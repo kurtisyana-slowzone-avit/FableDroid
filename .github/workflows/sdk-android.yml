@@ -1,0 +1,128 @@
+name: SDK Android build
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - thirdparty/rexglue-sdk-android.patch
+      - thirdparty/rexglue-sdk
+      - tools/sdk_patch.py
+      - .github/workflows/sdk-android.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdk-android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NDK_VERSION: 29.0.14206865
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 2G
+  CCACHE_COMPILERCHECK: content
+  # The SDK uses precompiled headers. ccache can only cache them with these
+  # settings plus -fno-pch-timestamp (see "Configure").
+  CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+
+jobs:
+  build:
+    name: Android arm64 runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out repository and submodules
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Apply SDK Android patch
+        id: sdk
+        run: |
+          python3 tools/sdk_patch.py apply
+          echo "commit=$(git rev-parse HEAD:thirdparty/rexglue-sdk)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Android NDK
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$SDK_ROOT" ]; then
+            echo "ANDROID_SDK_ROOT/ANDROID_HOME is not set" >&2
+            exit 1
+          fi
+          NDK="$SDK_ROOT/ndk/$NDK_VERSION"
+          if [ ! -f "$NDK/source.properties" ]; then
+            SDKMANAGER="$(command -v sdkmanager || find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)"
+            if [ -z "$SDKMANAGER" ]; then
+              echo "sdkmanager not found under $SDK_ROOT" >&2
+              exit 1
+            fi
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;$NDK_VERSION"
+          fi
+          cat "$NDK/source.properties"
+          echo "NDK=$NDK" >> "$GITHUB_ENV"
+
+      - name: Install ccache
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ccache
+          ccache --version
+
+      # The workflow file is part of the key because it holds the compiler flags.
+      - name: Cache compiler output
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: sdk-android-ccache-${{ env.NDK_VERSION }}-${{ steps.sdk.outputs.commit }}-${{ hashFiles('thirdparty/rexglue-sdk-android.patch', '.github/workflows/sdk-android.yml') }}
+          restore-keys: |
+            sdk-android-ccache-${{ env.NDK_VERSION }}-${{ steps.sdk.outputs.commit }}-
+            sdk-android-ccache-${{ env.NDK_VERSION }}-
+
+      # Same arguments as android/README.md, plus the compiler cache.
+      - name: Configure
+        working-directory: thirdparty/rexglue-sdk
+        run: |
+          cmake -S . -B out/build/android-arm64 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-31 -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release -DREXGLUE_USE_VULKAN=ON \
+            -DREXGLUE_ENABLE_FIDELITYFX=OFF -DREXGLUE_ENABLE_TRACY=OFF -DREXGLUE_BUILD_TESTS=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_FLAGS="-Xclang -fno-pch-timestamp"
+
+      - name: Build
+        id: build
+        working-directory: thirdparty/rexglue-sdk
+        run: |
+          ccache --zero-stats
+          cmake --build out/build/android-arm64
+
+      - name: Show compiler cache statistics
+        if: always() && steps.build.outcome != 'skipped'
+        run: ccache --show-stats --verbose
+
+      # Same header check as android/package_native.py.
+      - name: Check the built libraries are arm64 ELF files
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import struct
+
+          output = Path('thirdparty/rexglue-sdk/out/linux-arm64')
+          errors = []
+          for name in ('librexruntime.so', 'librexgpu-xenos.so'):
+              library = output / name
+              if not library.is_file():
+                  errors.append(f'Missing library: {library}')
+                  continue
+              with library.open('rb') as stream:
+                  header = stream.read(20)
+              if (len(header) < 20 or header[:5] != b'\x7fELF\x02'
+                      or struct.unpack_from('<H', header, 18)[0] != 183):
+                  errors.append(f'Not an Android arm64 ELF library: {library}')
+                  continue
+              print(f'{library}: arm64 ELF, {library.stat().st_size / 1048576:.1f} MiB')
+          if errors:
+              raise SystemExit('\n'.join(errors))
+          PY

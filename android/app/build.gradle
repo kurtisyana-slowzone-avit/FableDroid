@@ -1,3 +1,10 @@
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipInputStream
+
 plugins { id 'com.android.application' }
 
 // Release signing reads android/keystore.properties (never committed):
@@ -56,4 +63,136 @@ dependencies {
     androidTestImplementation 'junit:junit:4.13.2'
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.json:json:20240303'
+}
+
+// Khronos validation layer, debug builds only (docs/VALIDATION.md). Change the version and
+// hash together, from a release you have checked. Never edit the hash to get past a mismatch.
+def validationLayerVersion = '1.4.363.1'
+def validationLayerSha256 = '2c17b00a95b18fd63244b27332ef86f45c9269769f798a6261ce80b869c41af4'
+def validationLayerArchive = "android-binaries-${validationLayerVersion}.zip"
+// Shared by every checkout and kept by `clean`. -PvalidationLayerCacheDir=<dir> overrides it.
+def validationLayerCacheDir = providers.gradleProperty('validationLayerCacheDir')
+    .map { rootProject.file(it) }
+    .getOrElse(new File(gradle.gradleUserHomeDir, 'caches/fable2-vulkan-validation-layers'))
+
+abstract class ExtractValidationLayer extends DefaultTask {
+    @Input abstract Property<String> getArchiveUrl()
+    @Input abstract Property<String> getArchiveSha256()
+    @Input abstract Property<String> getLayerEntry()
+    @Input abstract Property<Boolean> getOffline()
+    @Internal abstract RegularFileProperty getCachedArchive()
+    @OutputFile abstract RegularFileProperty getLayer()
+
+    ExtractValidationLayer() {
+        // Run on every debug build, so the cached archive's hash is always checked.
+        outputs.upToDateWhen { false }
+    }
+
+    // The bytes that pass the hash check are the bytes that get cached and extracted.
+    @TaskAction
+    void extract() {
+        File archive = cachedArchive.get().asFile
+        byte[] bytes
+        if (archive.exists()) {
+            bytes = archive.bytes
+            requireHash(bytes, "cached archive ${archive}", 'Delete that file and build again to download a new copy.')
+        } else {
+            bytes = download(archive)
+            requireHash(bytes, "download from ${archiveUrl.get()}", 'Nothing was cached or extracted.')
+            store(bytes, archive)
+        }
+        try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(bytes))) {
+            ZipEntry entry
+            while ((entry = zip.nextEntry) != null) {
+                if (entry.name != layerEntry.get()) continue
+                File target = layer.get().asFile
+                Files.createDirectories(target.parentFile.toPath())
+                Files.copy(zip, target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                return
+            }
+        }
+        throw new GradleException("${archive} has no ${layerEntry.get()}.")
+    }
+
+    private void requireHash(byte[] bytes, String source, String advice) {
+        String actual = MessageDigest.getInstance('SHA-256').digest(bytes).encodeHex().toString()
+        if (actual != archiveSha256.get()) {
+            throw new GradleException("SHA-256 mismatch for the Vulkan validation layer ${source}: " +
+                "expected ${archiveSha256.get()}, got ${actual}. ${advice}")
+        }
+    }
+
+    private byte[] download(File archive) {
+        if (offline.get()) {
+            throw new GradleException("The Vulkan validation layer archive is not cached at ${archive} and Gradle " +
+                "is offline. Run a debug build once without --offline to download it.")
+        }
+        logger.lifecycle("Downloading ${archiveUrl.get()}")
+        try {
+            HttpURLConnection connection = (HttpURLConnection) new URL(archiveUrl.get()).openConnection()
+            connection.connectTimeout = 30_000
+            connection.readTimeout = 60_000
+            try {
+                if (connection.responseCode != 200) throw new IOException("HTTP ${connection.responseCode}")
+                return connection.inputStream.bytes
+            } finally {
+                connection.disconnect()
+            }
+        } catch (IOException e) {
+            throw new GradleException("Could not download the Vulkan validation layer from ${archiveUrl.get()} (${e}). " +
+                "Debug builds need network access until it is cached at ${archive}.", e)
+        }
+    }
+
+    // Written to a temporary name and moved into place, so an interrupted write is never reused.
+    private static void store(byte[] bytes, File archive) {
+        Files.createDirectories(archive.parentFile.toPath())
+        File partial = File.createTempFile(archive.name, '.part', archive.parentFile)
+        try {
+            partial.bytes = bytes
+            Files.move(partial.toPath(), archive.toPath(), StandardCopyOption.ATOMIC_MOVE)
+        } finally {
+            Files.deleteIfExists(partial.toPath())
+        }
+    }
+}
+
+// Reads the finished APK or AAB, so it does not matter which source folder, dependency or
+// asset a layer came from. A rejected package is deleted so it cannot be shipped by mistake.
+class RejectVulkanLayers implements Action<Task> {
+    @Override
+    void execute(Task task) {
+        def packages = task.outputs.files.asFileTree.files.findAll { it.name.endsWith('.apk') || it.name.endsWith('.aab') }
+        if (packages.isEmpty()) throw new GradleException("${task.path} left no APK or AAB to check for Vulkan layers.")
+        packages.each { File file ->
+            List<String> layers = new ZipFile(file).withCloseable { zip ->
+                zip.entries().collect { it.name }.findAll { it ==~ /(.*\/)?libVkLayer_[^\/]*\.so/ }
+            }
+            if (layers) {
+                String outcome = file.delete() ? 'The package was deleted' : "Delete ${file} by hand"
+                throw new GradleException("Release package ${file.name} contains Vulkan layers: ${layers.join(', ')}. " +
+                    "${outcome}. Vulkan layers belong only in debug builds (docs/VALIDATION.md).")
+            }
+        }
+    }
+}
+
+def extractValidationLayer = tasks.register('extractValidationLayer', ExtractValidationLayer) {
+    description = 'Downloads, verifies and extracts the pinned Vulkan validation layer for debug builds.'
+    archiveUrl = 'https://github.com/KhronosGroup/Vulkan-ValidationLayers/releases/download/' +
+        "vulkan-sdk-${validationLayerVersion}/${validationLayerArchive}"
+    archiveSha256 = validationLayerSha256
+    layerEntry = "android-binaries-${validationLayerVersion}/arm64-v8a/libVkLayer_khronos_validation.so"
+    offline = gradle.startParameter.offline
+    cachedArchive.fileValue(new File(validationLayerCacheDir, validationLayerArchive))
+    layer = layout.projectDirectory.file('src/debug/jniLibs/arm64-v8a/libVkLayer_khronos_validation.so')
+}
+
+// The Android plugin creates these tasks after evaluation. tasks.named fails the build if one
+// is ever renamed, so neither rule can silently stop applying.
+afterEvaluate {
+    tasks.named('mergeDebugJniLibFolders') { dependsOn extractValidationLayer }
+    ['packageRelease', 'packageReleaseBundle'].each { name ->
+        tasks.named(name) { doLast(new RejectVulkanLayers()) }
+    }
 }

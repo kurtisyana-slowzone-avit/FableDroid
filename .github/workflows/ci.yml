@@ -59,6 +59,13 @@ jobs:
         working-directory: android
         run: ./gradlew :app:testDebugUnitTest --no-daemon
 
+      # CI has no native game libraries, so this proves the packaging, not that the game runs.
+      - name: Build debug APK and check it contains the Vulkan validation layer
+        working-directory: android
+        run: |
+          ./gradlew :app:assembleDebug --no-daemon
+          unzip -Z1 app/build/outputs/apk/debug/*.apk | grep -Fx 'lib/arm64-v8a/libVkLayer_khronos_validation.so'
+
       - name: Validate MASTER_PLAN.md
         run: |
           if [ -f ".agents/skills/next-task/scripts/plan_tasks.py" ]; then

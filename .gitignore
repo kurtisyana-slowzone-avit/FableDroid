@@ -57,6 +57,7 @@ __pycache__/
 !tools/generate_game_versions.py
 !tools/sdk_patch.py
 !tools/bench/*.py
+!tools/android/check_elf_alignment.py
 !tests/*.py
 !tools/prepare_renderer_mspack.py
 !tools/stage_renderer_sdk.py

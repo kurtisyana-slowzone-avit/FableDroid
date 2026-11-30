@@ -98,13 +98,15 @@ jobs:
         working-directory: thirdparty/rexglue-sdk
         run: |
           ccache --zero-stats
-          cmake --build out/build/android-arm64
+          # The default build leaves out the libadrenotools hooks, so name them.
+          cmake --build out/build/android-arm64 \
+            --target all main_hook hook_impl file_redirect_hook gsl_alloc_hook
 
       - name: Show compiler cache statistics
         if: always() && steps.build.outcome != 'skipped'
         run: ccache --show-stats --verbose
 
-      # Same header check as android/package_native.py.
+      # Same header check as android/package_native.py, for every SDK library it packages.
       - name: Check the built libraries are arm64 ELF files
         run: |
           python3 - <<'PY'
@@ -113,7 +115,8 @@ jobs:
 
           output = Path('thirdparty/rexglue-sdk/out/linux-arm64')
           errors = []
-          for name in ('librexruntime.so', 'librexgpu-xenos.so'):
+          for name in ('librexruntime.so', 'librexgpu-xenos.so', 'libSDL3.so', 'libmain_hook.so',
+                       'libhook_impl.so', 'libfile_redirect_hook.so', 'libgsl_alloc_hook.so'):
               library = output / name
               if not library.is_file():
                   errors.append(f'Missing library: {library}')
@@ -129,8 +132,8 @@ jobs:
               raise SystemExit('\n'.join(errors))
           PY
 
-      # Covers every APK library that needs no game files: the SDK libraries and
-      # libadrenotools hooks, the NDK's C++ library and the bundled driver.
+      # Covers every release APK library that needs no game files: the SDK libraries and
+      # hooks required above, the NDK's C++ library and the bundled driver.
       - name: Check native libraries support 16 KB memory pages
         run: |
           python3 tools/android/check_elf_alignment.py \

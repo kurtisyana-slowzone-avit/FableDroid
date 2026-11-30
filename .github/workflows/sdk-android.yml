@@ -7,6 +7,8 @@ on:
       - thirdparty/rexglue-sdk-android.patch
       - thirdparty/rexglue-sdk
       - tools/sdk_patch.py
+      - tools/android/check_elf_alignment.py
+      - android/app/src/main/assets/gpu_drivers/**
       - .github/workflows/sdk-android.yml
 
 permissions:
@@ -126,3 +128,12 @@ jobs:
           if errors:
               raise SystemExit('\n'.join(errors))
           PY
+
+      # Covers every APK library that needs no game files: the SDK libraries and
+      # libadrenotools hooks, the NDK's C++ library and the bundled driver.
+      - name: Check native libraries support 16 KB memory pages
+        run: |
+          python3 tools/android/check_elf_alignment.py \
+            thirdparty/rexglue-sdk/out/linux-arm64 \
+            "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
+            android/app/src/main/assets/gpu_drivers/turnip27

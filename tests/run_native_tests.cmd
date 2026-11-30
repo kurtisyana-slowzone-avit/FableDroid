@@ -1,25 +1,13 @@
 @echo off
-rem Standalone synthetic tests: no game files, GPU, SDL or audio device needed.
+rem Thin wrapper: the tests are defined in run_native_tests.py.
 setlocal
-set "ROOT=%~dp0.."
-set "SDK=%~1"
-if not defined SDK set "SDK=%ROOT%\thirdparty\rexglue-sdk"
-set "OUT=%ROOT%\out\tests\runtime-unit-tests"
-if not exist "%OUT%" mkdir "%OUT%"
-python "%ROOT%\tools\generate_game_versions.py" --check || exit /b 1
-clang++ -std=c++23 -I"%SDK%\include" "%~dp0native\test_clocked_audio_sink.cpp" -o "%OUT%\audio.exe" || exit /b 1
-"%OUT%\audio.exe" || exit /b 1
-clang++ -std=c++23 -I"%SDK%\include" "%~dp0native\test_frame_limiter.cpp" "%SDK%\src\graphics\frame_limiter.cpp" -o "%OUT%\limiter.exe" || exit /b 1
-"%OUT%\limiter.exe" || exit /b 1
-clang++ -std=c++23 -I"%SDK%\include" "%~dp0native\test_guest_frame_meter.cpp" -o "%OUT%\meter.exe" || exit /b 1
-"%OUT%\meter.exe" || exit /b 1
-rem Keyboard/mouse -> gamepad map parsing (links the SDK's real keybinds.cpp;
-rem the extra -I dirs are the SDK's own thirdparty headers pulled in by its cvar
-rem and ppc/context includes).
-clang++ -std=c++23 -I"%SDK%\include" -I"%SDK%\thirdparty\fmt\include" -I"%SDK%\thirdparty\simde" -I"%SDK%\thirdparty\spdlog\include" -I"%ROOT%" "%~dp0native\test_keyboard_gamepad_map.cpp" "%SDK%\src\ui\keybinds.cpp" -o "%OUT%\map.exe" || exit /b 1
-"%OUT%\map.exe" || exit /b 1
-for %%P in (goty-compatible goty-us-eu goty-german) do (
-  clang++ -std=c++23 -DFABLE2_BUILD_PROFILE=\"%%P\" "%~dp0native\test_xex_verify.cpp" -o "%OUT%\xex-%%P.exe" || exit /b 1
-  "%OUT%\xex-%%P.exe" || exit /b 1
+set "PYTHON="
+where py.exe >nul 2>nul && set "PYTHON=py -3"
+rem Without the launcher, use python but skip the Microsoft Store stub.
+if not defined PYTHON for /f "delims=" %%P in ('where python.exe 2^>nul ^| findstr /v /i "WindowsApps"') do if not defined PYTHON set PYTHON="%%P"
+if not defined PYTHON (
+  echo Error: Python 3 not found. Install it from python.org. 1>&2
+  exit /b 1
 )
-exit /b 0
+%PYTHON% "%~dp0run_native_tests.py" %*
+exit /b %errorlevel%

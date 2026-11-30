@@ -41,8 +41,10 @@ def native_tests(sdk: Path) -> list[tuple[str, list[str]]]:
             ],
         ),
         ("meter", [sdk_include, str(NATIVE / "test_guest_frame_meter.cpp")]),
-        # Links the SDK's real keybinds.cpp. The extra include paths are the SDK's
-        # own thirdparty headers, used by its cvar and ppc/context headers.
+        # Links the SDK's real keybinds.cpp. The extra SDK include paths are its own
+        # thirdparty headers, used by its cvar and ppc/context headers. As in the
+        # CMake builds, src/core holds fable2_config.h, and the SDK's logging
+        # headers need the compiled fmt library.
         (
             "map",
             [
@@ -51,8 +53,10 @@ def native_tests(sdk: Path) -> list[tuple[str, list[str]]]:
                 f"-I{sdk / 'thirdparty' / 'simde'}",
                 f"-I{sdk / 'thirdparty' / 'spdlog' / 'include'}",
                 f"-I{ROOT}",
+                f"-I{ROOT / 'src' / 'core'}",
                 str(NATIVE / "test_keyboard_gamepad_map.cpp"),
                 str(sdk / "src" / "ui" / "keybinds.cpp"),
+                str(sdk / "thirdparty" / "fmt" / "src" / "format.cc"),
             ],
         ),
     ]

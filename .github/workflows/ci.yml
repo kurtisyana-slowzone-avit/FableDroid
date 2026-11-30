@@ -102,8 +102,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installerswhere.exe" -latest -products * -property installationPath
-          $bin = Join-Path $vs 'VC\Tools\Llvmdin'
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $bin = Join-Path $vs 'VC\Tools\Llvm\x64\bin'
           if (-not (Test-Path "$bin\clang++.exe")) { Get-ChildItem $bin -ErrorAction SilentlyContinue; throw "no clang++.exe in $bin" }
           & "$bin\clang++.exe" --version
           $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8

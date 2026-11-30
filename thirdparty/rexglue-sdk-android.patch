@@ -5906,7 +5906,7 @@ index 8197bb4..57549ab 100644
      XE_UI_VULKAN_FEATURE(independentBlend)
      XE_UI_VULKAN_FEATURE(geometryShader)
 diff --git a/src/ui/vulkan/vulkan_instance.cpp b/src/ui/vulkan/vulkan_instance.cpp
-index 914b311..2146b0a 100644
+index 914b311..5996f64 100644
 --- a/src/ui/vulkan/vulkan_instance.cpp
 +++ b/src/ui/vulkan/vulkan_instance.cpp
 @@ -9,6 +9,7 @@
@@ -5917,7 +5917,7 @@ index 914b311..2146b0a 100644
  #include <sstream>
  #include <string>
  #include <unordered_map>
-@@ -25,12 +26,119 @@
+@@ -25,12 +26,181 @@
  #include "vulkan_moltenvk.h"
  #endif
  
@@ -5940,6 +5940,9 @@ index 914b311..2146b0a 100644
 +REXCVAR_DEFINE_STRING(vulkan_android_driver_env, "", "UI/Vulkan",
 +                      "Semicolon-separated NAME=VALUE environment variables to set before loading "
 +                      "the custom Vulkan driver, such as TU_DEBUG=sysmem for Turnip.");
++REXCVAR_DEFINE_BOOL(vulkan_android_mesa_cache, true, "UI/Vulkan",
++                    "Give the custom Vulkan driver its own Mesa shader cache directory in the app "
++                    "cache, unless MESA_SHADER_CACHE_DIR is already set.");
 +#endif
  
  namespace rex {
@@ -5948,6 +5951,60 @@ index 914b311..2146b0a 100644
  
 +#if REX_PLATFORM_ANDROID
 +namespace {
++// Percent-encodes a driver name into a single path component. The encoding is
++// reversible, so different drivers never get the same component, and encoding a
++// leading dot also covers "." and "..".
++std::string EncodeDriverNameAsPathComponent(const std::string& driver_name) {
++  static constexpr char kHexDigits[] = "0123456789ABCDEF";
++  std::string component;
++  for (char c : driver_name) {
++    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' ||
++        c == '_' || (c == '.' && !component.empty())) {
++      component += c;
++    } else {
++      const auto byte = static_cast<unsigned char>(c);
++      component += '%';
++      component += kHexDigits[byte >> 4];
++      component += kHexDigits[byte & 0xF];
++    }
++  }
++  return component;
++}
++
++// Mesa only keeps compiled shaders between launches if it has a writable
++// directory, which Android doesn't provide by default. Failing to set one up
++// must not prevent the driver from loading. Returns whether this function set
++// MESA_SHADER_CACHE_DIR.
++bool SetMesaShaderCacheDirectory(const std::string& driver_name, const char* internal_storage) {
++  if (!REXCVAR_GET(vulkan_android_mesa_cache)) {
++    return false;
++  }
++  const char* existing = std::getenv("MESA_SHADER_CACHE_DIR");
++  if (existing && *existing) {
++    REXLOG_INFO("Custom Vulkan driver: MESA_SHADER_CACHE_DIR is already set to {}", existing);
++    return false;
++  }
++  const char* cache_storage = SDL_GetAndroidCachePath();
++  const std::filesystem::path cache_dir =
++      std::filesystem::path(cache_storage ? cache_storage : internal_storage) /
++      "mesa_shader_cache" / EncodeDriverNameAsPathComponent(driver_name);
++  std::error_code ec;
++  std::filesystem::create_directories(cache_dir, ec);
++  if (ec) {
++    REXLOG_ERROR("Custom Vulkan driver: couldn't create Mesa shader cache directory {}: {}",
++                 cache_dir.string(), ec.message());
++    return false;
++  }
++  // Overwriting because the variable may be set, but empty.
++  if (setenv("MESA_SHADER_CACHE_DIR", cache_dir.c_str(), 1)) {
++    REXLOG_ERROR("Custom Vulkan driver: couldn't set MESA_SHADER_CACHE_DIR to {}",
++                 cache_dir.string());
++    return false;
++  }
++  REXLOG_INFO("Custom Vulkan driver: set MESA_SHADER_CACHE_DIR={}", cache_dir.string());
++  return true;
++}
++
 +bool LoadAndroidCustomDriver(platform::DynamicLibrary& loader) {
 +  const std::string& driver_name = REXCVAR_GET(vulkan_android_custom_driver);
 +  if (driver_name.empty()) {
@@ -6018,10 +6075,15 @@ index 914b311..2146b0a 100644
 +  }
 +  std::string hook_dir = std::filesystem::path(self_info.dli_fname).parent_path().string() + "/";
 +  std::string driver_dir_string = driver_dir.string() + "/";
++  const bool mesa_cache_set = SetMesaShaderCacheDirectory(driver_name, internal_storage);
 +  void* handle = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, nullptr,
 +                                            hook_dir.c_str(), driver_dir_string.c_str(),
 +                                            library_name.c_str(), nullptr, nullptr);
 +  if (!handle) {
++    if (mesa_cache_set) {
++      // The system driver will be used instead.
++      unsetenv("MESA_SHADER_CACHE_DIR");
++    }
 +    REXLOG_ERROR("Custom Vulkan driver: adrenotools failed to load {}{}", driver_dir_string,
 +                 library_name);
 +    return false;
@@ -6037,7 +6099,7 @@ index 914b311..2146b0a 100644
  std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
                                                         const bool try_enable_validation) {
    std::unique_ptr<VulkanInstance> vulkan_instance(new VulkanInstance());
-@@ -75,6 +183,10 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+@@ -75,6 +245,10 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
      return nullptr;
    }
  #else

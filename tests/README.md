@@ -11,9 +11,9 @@ python tests/run_native_tests.py
 
 Python tests also cover Debug/Release SDK staging with synthetic
 files, including failure when Debug DLLs or import libraries are missing.
-The native runner works on Windows, Linux and macOS. It needs `clang++` with
-C++23 support, the patched SDK source and three of the SDK's nested submodules,
-which the keyboard map test uses:
+The native runner supports Windows, Linux and macOS, but hasn't been run on
+macOS yet. It needs `clang++` with C++23 support, the patched SDK source and
+three of the SDK's nested submodules, which the keyboard map test uses:
 
 ```sh
 git submodule update --init thirdparty/rexglue-sdk

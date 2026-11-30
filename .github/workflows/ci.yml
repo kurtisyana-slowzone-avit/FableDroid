@@ -32,6 +32,15 @@ jobs:
           git submodule update --init thirdparty/rexglue-sdk
           python3 tools/sdk_patch.py check
 
+      # The patch stays applied. Later steps don't use the SDK source.
+      - name: Apply SDK Android patch
+        run: python3 tools/sdk_patch.py apply
+
+      - name: Run native synthetic tests
+        run: |
+          git -C thirdparty/rexglue-sdk submodule update --init thirdparty/fmt thirdparty/simde thirdparty/spdlog
+          python3 tests/run_native_tests.py
+
       - name: Set up JDK 21
         uses: actions/setup-java@v6
         with:

@@ -1,6 +1,6 @@
 # Renderer and patch options
 
-This is the reference for the 84 options that shape FableDroid's renderer and game patches on Android. It covers every key the launcher writes, every cvar added by `thirdparty/rexglue-sdk-android.patch`, every cvar seeded in `src/core/fable_2_app.h`, and every `[patches]` and `[perf]` key in `fable2_config.toml`.
+This is the reference for the 85 options that shape FableDroid's renderer and game patches on Android. It covers every key the launcher writes, every cvar added by `thirdparty/rexglue-sdk-android.patch`, every cvar seeded in `src/core/fable_2_app.h`, and every `[patches]` and `[perf]` key in `fable2_config.toml`.
 
 Values were read from the code at SDK commit `cc5f03d` with the Android patch. `tests/test_renderer_options_doc.py` fails if a covered option is missing from this file.
 
@@ -71,6 +71,7 @@ Values were read from the code at SDK commit `cc5f03d` with the Android patch. `
 | `spirv_unsigned_texture_variant` | `fable_2.toml` | `false` | `true` | `false` | `shader-codegen` | no | Part of the cheaper texture-fetch paths: 18.1 to 21.7 FPS (`ANDROID_PERFORMANCE.md`). |
 | `spirv_vfetch_single_binding_switch` | `fable_2.toml` | `true` | `true` | `false` | `shader-codegen` | yes | Not measured. |
 | `tessellation_factor_cap` | `fable_2.toml` | `0.0` | `8.0` | `0.0` | `shader-codegen` | no | Factor 6 instead of 8: neutral or worse (`ANDROID_PERFORMANCE.md`). |
+| `vulkan_android_mesa_cache` | `fable_2.toml` | `true` | `true`; only used when a custom driver is loaded | `false` | `shader-codegen` | yes | Not measured; T-043 checks it on a phone. Gives each custom driver its own `MESA_SHADER_CACHE_DIR` under `mesa_shader_cache/` in the app's cache folder. A value that is already set, including one from `vulkan_android_driver_env`, is kept. |
 
 ## memory-upload
 
@@ -194,6 +195,7 @@ Compatibility does not recreate the unpatched renderer. It can only set the mana
 - **Guest memory:** `readback_memexport`
 - **Render targets:** `execute_unclipped_draw_vs_on_cpu`, `rt_clear_quad_vs_hashes` and `rt_transfer_skip_mask`
 - **Audio output:** `audio_force_stereo`
+- **Driver shader cache:** `vulkan_android_mesa_cache`
 
 `spirv_exponent_bias_bits` has no proven Reference, and the patch's unconditional changes also remain.
 

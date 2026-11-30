@@ -97,6 +97,17 @@ jobs:
         with:
           persist-credentials: false
 
+      # The image's C:\Program Files\LLVM is older than its MSVC library accepts.
+      - name: Use the Clang that comes with Visual Studio (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installerswhere.exe" -latest -products * -property installationPath
+          $bin = Join-Path $vs 'VC\Tools\Llvmdin'
+          if (-not (Test-Path "$bin\clang++.exe")) { Get-ChildItem $bin -ErrorAction SilentlyContinue; throw "no clang++.exe in $bin" }
+          & "$bin\clang++.exe" --version
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
       - name: Prepare SDK
         shell: bash
         run: |
@@ -140,9 +151,7 @@ jobs:
           ext = '.exe' if sys.platform == 'win32' else ''
           results = []
           for name, args in r.native_tests(r.DEFAULT_SDK):
-              variants = [('as ported', [])]
-              if name == 'map':
-                  variants.append(('diagnostic only, plus -I src/core', [f"-I{r.ROOT / 'src' / 'core'}"]))
+              variants = [('runner command', [])]
               for label, extra in variants:
                   exe = r.OUT / f'diag-{name}{ext}'
                   print(f'--- {name} ({label})', flush=True)

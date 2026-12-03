@@ -5317,7 +5317,7 @@ index b49e033..1fc9e8c 100644
          auto& args = *reinterpret_cast<const ArgsVkSetBlendConstants*>(stream);
          dfn.vkCmdSetBlendConstants(command_buffer, args.blend_constants);
 diff --git a/src/graphics/vulkan/pipeline_cache.cpp b/src/graphics/vulkan/pipeline_cache.cpp
-index c453f35..a9cd480 100644
+index c453f35..6d009af 100644
 --- a/src/graphics/vulkan/pipeline_cache.cpp
 +++ b/src/graphics/vulkan/pipeline_cache.cpp
 @@ -12,10 +12,13 @@
@@ -5495,7 +5495,7 @@ index c453f35..a9cd480 100644
    // Destroy all internal shaders.
    ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyShaderModule, device,
                                           depth_only_fragment_shader_);
-@@ -884,6 +956,215 @@ void VulkanPipelineCache::Shutdown() {
+@@ -884,6 +956,222 @@ void VulkanPipelineCache::Shutdown() {
    shader_translator_.reset();
  }
  
@@ -5651,6 +5651,9 @@ index c453f35..a9cd480 100644
 +    if (save_needed || creation_count != saved_creation_count) {
 +      std::vector<uint8_t> data;
 +      VkResult result = VK_INCOMPLETE;
++      // The size the driver reported, if it's too large to save. Checked
++      // before allocating, so a huge cache is never copied.
++      size_t too_large_size = 0;
 +      {
 +        // vkGetPipelineCacheData may run alongside pipeline creation, so the
 +        // cache can grow between the size query and the copy: retry then.
@@ -5659,6 +5662,10 @@ index c453f35..a9cd480 100644
 +          size_t data_size = 0;
 +          result = dfn.vkGetPipelineCacheData(device, vk_pipeline_cache_, &data_size, nullptr);
 +          if (result != VK_SUCCESS) {
++            break;
++          }
++          if (data_size > store::kMaxFileSize - store::kHeaderSize) {
++            too_large_size = data_size;
 +            break;
 +          }
 +          data.resize(data_size);
@@ -5670,16 +5677,16 @@ index c453f35..a9cd480 100644
 +          }
 +        }
 +      }
++      if (too_large_size) {
++        REXGPU_WARN(
++            "VulkanPipelineCache: The pipeline cache has grown past 64 MB ({} bytes), keeping "
++            "the last saved file and not saving it again until restart",
++            too_large_size);
++        // Writing nothing more this run, including at shutdown.
++        return;
++      }
 +      bool saved = false;
 +      if (result == VK_SUCCESS) {
-+        if (data.size() > store::kMaxFileSize - store::kHeaderSize) {
-+          REXGPU_WARN(
-+              "VulkanPipelineCache: The pipeline cache has grown past 64 MB ({} bytes), keeping "
-+              "the last saved file and not saving it again until restart",
-+              data.size());
-+          // Writing nothing more this run, including at shutdown.
-+          return;
-+        }
 +        const uint64_t checksum = store::Checksum(data);
 +        if (!save_needed && saved_checksum_known && checksum == saved_checksum) {
 +          saved = true;
@@ -5711,7 +5718,7 @@ index c453f35..a9cd480 100644
  VulkanShader* VulkanPipelineCache::LoadShader(xenos::ShaderType shader_type,
                                                const uint32_t* host_address, uint32_t dword_count) {
    // Hash the input memory and lookup the shader.
-@@ -992,6 +1273,22 @@ SpirvShaderTranslator::Modification VulkanPipelineCache::GetCurrentPixelShaderMo
+@@ -992,6 +1280,22 @@ SpirvShaderTranslator::Modification VulkanPipelineCache::GetCurrentPixelShaderMo
      modification.pixel.param_gen_point = 0;
    }
  
@@ -5734,7 +5741,7 @@ index c453f35..a9cd480 100644
    if (render_target_cache_.GetPath() == RenderTargetCache::Path::kHostRenderTargets) {
      using DepthStencilMode = SpirvShaderTranslator::Modification::DepthStencilMode;
      if (render_target_cache_.depth_float24_convert_in_pixel_shader() &&
-@@ -1250,6 +1547,9 @@ bool VulkanPipelineCache::TranslateAnalyzedShader(SpirvShaderTranslator& transla
+@@ -1250,6 +1554,9 @@ bool VulkanPipelineCache::TranslateAnalyzedShader(SpirvShaderTranslator& transla
    if (translation.GetOrCreateShaderModule() == VK_NULL_HANDLE) {
      return false;
    }
@@ -5744,7 +5751,7 @@ index c453f35..a9cd480 100644
  
    // TODO(Triang3l): Log that the shader has been successfully translated in
    // common code.
-@@ -3485,8 +3785,18 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
+@@ -3485,8 +3792,18 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
    const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
    const VkDevice device = vulkan_device->device();
    VkPipeline pipeline;
@@ -5765,7 +5772,7 @@ index c453f35..a9cd480 100644
    if (create_result != VK_SUCCESS) {
      uint64_t ps_hash = creation_arguments.pixel_shader
                             ? creation_arguments.pixel_shader->shader().ucode_data_hash()
-@@ -3502,6 +3812,16 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
+@@ -3502,6 +3819,16 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
          uint32_t(use_dynamic_rendering));
      return false;
    }
@@ -5782,7 +5789,7 @@ index c453f35..a9cd480 100644
    bool was_placeholder =
        creation_arguments.pipeline->second.is_placeholder.load(std::memory_order_acquire);
    VkPipeline old_pipeline =
-@@ -3513,6 +3833,12 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
+@@ -3513,6 +3840,12 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
    } else {
      creation_arguments.pipeline->second.is_placeholder.store(false, std::memory_order_release);
      if (was_placeholder && old_pipeline != VK_NULL_HANDLE) {
@@ -5795,7 +5802,7 @@ index c453f35..a9cd480 100644
        std::lock_guard<std::mutex> lock(deferred_destroy_lock_);
        deferred_destroy_pipelines_.emplace_back(command_processor_.GetCurrentSubmission(),
                                                 old_pipeline);
-@@ -3544,6 +3870,15 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
+@@ -3544,6 +3877,15 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
      }
  
      bool created = EnsurePipelineCreated(creation_arguments);

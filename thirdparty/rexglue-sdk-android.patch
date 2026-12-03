@@ -816,6 +816,177 @@ index aa55a4a..c8bb914 100644
  XE_UI_VULKAN_FUNCTION(vkInvalidateMappedMemoryRanges)
  XE_UI_VULKAN_FUNCTION(vkMapMemory)
  XE_UI_VULKAN_FUNCTION(vkResetCommandPool)
+diff --git a/include/rex/ui/vulkan/gpu_report.h b/include/rex/ui/vulkan/gpu_report.h
+new file mode 100644
+index 0000000..5e7b1b9
+--- /dev/null
++++ b/include/rex/ui/vulkan/gpu_report.h
+@@ -0,0 +1,165 @@
++// Copyright 2026 Fable II Recomp contributors.
++// Released under the BSD license; see LICENSE in the SDK root.
++//
++// GPU and host capability report (gpu_report.json).
++//
++// Vulkan start-up code records what it finds here, and the report is written
++// to REX_ANDROID_STORAGE_DIR (the app's external files directory on Android)
++// after the first successful swapchain creation, and whenever instance, device,
++// surface or swapchain creation fails. Where REX_ANDROID_STORAGE_DIR isn't set,
++// the process-wide functions do nothing.
++//
++// Only initialisation and failure handling may call the process-wide
++// functions: they take a lock and allocate. IsComplete() is the only exception
++// and is lock-free.
++//
++// A value that couldn't be read is recorded as null, never guessed. Never
++// record serial numbers, Android IDs, account names or host file paths; pass
++// driver-provided text through ScrubHostPaths.
++//
++// This header doesn't include Vulkan headers, so the JSON encoder can be tested
++// without a GPU or the Vulkan SDK.
++
++#pragma once
++
++#include <cstdint>
++#include <filesystem>
++#include <memory>
++#include <string>
++#include <string_view>
++#include <type_traits>
++
++namespace rex::ui::vulkan::gpu_report {
++
++// Bumped when a key is renamed or removed, or a value changes type.
++inline constexpr int64_t kSchemaVersion = 1;
++inline constexpr std::string_view kFileName = "gpu_report.json";
++
++// Appends `value` to `out` as a JSON string literal. Quotes, backslashes and
++// control characters are escaped. Valid UTF-8 is copied unchanged, and each
++// ill-formed UTF-8 sequence (maximal subpart, as Unicode recommends) becomes
++// U+FFFD, so the output is always valid JSON in valid UTF-8.
++void AppendJsonString(std::string& out, std::string_view value);
++
++// Replaces anything that looks like an absolute host file path ("/vendor/...",
++// "C:\...", "~/...") with "<path>". For driver-provided text such as
++// driverInfo, which can name files on the device.
++std::string ScrubHostPaths(std::string_view text);
++
++// "major.minor.patch" of a Vulkan API version number (the variant is ignored).
++std::string FormatVulkanVersion(uint32_t version);
++
++// An ordered JSON object. Paths are keys separated by '.', and a decimal
++// segment selects an array item. Setting an existing key replaces its value in
++// place, so keys keep the order in which they were first set. Missing objects
++// on the way are created, and a non-object on the way is replaced by one. An
++// empty path, or an empty segment, is ignored.
++class Document {
++ public:
++  Document();
++  ~Document();
++  Document(Document&&) noexcept;
++  Document& operator=(Document&&) noexcept;
++  Document(const Document&) = delete;
++  Document& operator=(const Document&) = delete;
++
++  void SetString(std::string_view path, std::string_view value);
++  void SetInteger(std::string_view path, int64_t value);
++  void SetUnsigned(std::string_view path, uint64_t value);
++  // NaN and infinities are recorded as null.
++  void SetDouble(std::string_view path, double value);
++  void SetBool(std::string_view path, bool value);
++  // Records that a value is unavailable.
++  void SetNull(std::string_view path);
++  template <typename T>
++    requires(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>)
++  void SetNumber(std::string_view path, T value) {
++    if constexpr (std::is_floating_point_v<T>) {
++      SetDouble(path, double(value));
++    } else if constexpr (std::is_signed_v<T>) {
++      SetInteger(path, int64_t(value));
++    } else {
++      SetUnsigned(path, uint64_t(value));
++    }
++  }
++  // {"value": value, "name": name}, for Vulkan enums and flags.
++  void SetEnum(std::string_view path, int64_t value, std::string_view name);
++  // Sets an empty array, replacing any value.
++  void SetEmptyArray(std::string_view path);
++  // Appends a string to the array at `path`, creating the array if needed.
++  void AppendToArray(std::string_view path, std::string_view value);
++  // Appends an empty object to the array at `path` and returns its index, for
++  // use as a path segment.
++  size_t AppendObjectToArray(std::string_view path);
++  void Remove(std::string_view path);
++
++  // Sets the top-level "failure" object: the stage ("instance", "device",
++  // "surface" or "swapchain"), the VkResult as {"value", "name"} (null when the
++  // failure has no VkResult) and a human-readable detail.
++  void SetFailure(std::string_view stage, int32_t vk_result, std::string_view vk_result_name,
++                  std::string_view detail);
++  void SetFailure(std::string_view stage, std::string_view detail);
++  void ClearFailure();
++  bool HasFailure() const;
++
++  // Two-space indented JSON with a trailing newline.
++  std::string ToJson() const;
++
++ private:
++  struct Node;
++  std::unique_ptr<Node> root_;
++};
++
++// Writes `contents` to `path` + ".tmp", flushes it, then renames it over
++// `path`, so readers see either the old or the new file. Returns false on any
++// error, leaving `path` unchanged.
++bool WriteFileAtomically(const std::filesystem::path& path, std::string_view contents);
++
++// Process-wide report. Enabled when REX_ANDROID_STORAGE_DIR is set and not
++// empty when first used. On Android the host section (page size, API level,
++// manufacturer, model and SoC model) is recorded when the report is created.
++bool IsEnabled();
++void SetString(std::string_view path, std::string_view value);
++void SetBool(std::string_view path, bool value);
++void SetNull(std::string_view path);
++void SetEnum(std::string_view path, int64_t value, std::string_view name);
++void SetEmptyArray(std::string_view path);
++void AppendToArray(std::string_view path, std::string_view value);
++size_t AppendObjectToArray(std::string_view path);
++void Remove(std::string_view path);
++void SetNumberImpl(std::string_view path, int64_t value);
++void SetNumberImpl(std::string_view path, uint64_t value);
++void SetNumberImpl(std::string_view path, double value);
++template <typename T>
++  requires(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>)
++void SetNumber(std::string_view path, T value) {
++  if constexpr (std::is_floating_point_v<T>) {
++    SetNumberImpl(path, double(value));
++  } else if constexpr (std::is_signed_v<T>) {
++    SetNumberImpl(path, int64_t(value));
++  } else {
++    SetNumberImpl(path, uint64_t(value));
++  }
++}
++
++void SetFailure(std::string_view stage, int32_t vk_result, std::string_view vk_result_name,
++                std::string_view detail);
++void SetFailure(std::string_view stage, std::string_view detail);
++// SetFailure, then Flush.
++bool ReportFailure(std::string_view stage, int32_t vk_result, std::string_view vk_result_name,
++                   std::string_view detail);
++bool ReportFailure(std::string_view stage, std::string_view detail);
++
++// Writes the report to <REX_ANDROID_STORAGE_DIR>/gpu_report.json, atomically.
++// Returns false if disabled or the write failed.
++bool Flush();
++// Removes any failure, flushes, and marks the report complete.
++bool FlushComplete();
++// True if disabled, or if FlushComplete ran and no failure was set since.
++// Lock-free and allocation-free.
++bool IsComplete();
++
++// The report as JSON, for tests and logging.
++std::string ToJson();
++
++}  // namespace rex::ui::vulkan::gpu_report
 diff --git a/include/rex/ui/windowed_app.h b/include/rex/ui/windowed_app.h
 index 50638d6..5e3e6f5 100644
 --- a/include/rex/ui/windowed_app.h
@@ -5720,10 +5891,18 @@ index 76cc877..9308f35 100644
      uint32_t state = page_table_[page_number].state;
      if ((allocation_type == memory::kMemoryAllocationReserve) && state) {
 diff --git a/src/ui/CMakeLists.txt b/src/ui/CMakeLists.txt
-index 5bd3dc5..850902b 100644
+index 5bd3dc5..61674a7 100644
 --- a/src/ui/CMakeLists.txt
 +++ b/src/ui/CMakeLists.txt
-@@ -72,6 +72,10 @@ elseif(APPLE)
+@@ -33,6 +33,7 @@ set(REXUI_OVERLAY_SOURCES
+ 
+ # Vulkan UI backend
+ set(REXUI_VULKAN_SOURCES
++    vulkan/gpu_report.cpp
+     vulkan/linked_type_descriptor_set_allocator.cpp
+     vulkan/vulkan_moltenvk.cpp
+     vulkan/single_layout_descriptor_set_pool.cpp
+@@ -72,6 +73,10 @@ elseif(APPLE)
      set(REXUI_PLATFORM_SOURCES
          surface_mac.cpp
      )
@@ -5734,7 +5913,7 @@ index 5bd3dc5..850902b 100644
  else()
      set(REXUI_PLATFORM_SOURCES
          surface_gnulinux.cpp
-@@ -146,7 +150,13 @@ if(REXGLUE_USE_VULKAN)
+@@ -146,7 +151,13 @@ if(REXGLUE_USE_VULKAN)
  endif()
  
  # Platform-specific dependencies
@@ -5880,13 +6059,762 @@ index 0000000..b1257b3
 +
 +}  // namespace ui
 +}  // namespace rex
+diff --git a/src/ui/vulkan/gpu_report.cpp b/src/ui/vulkan/gpu_report.cpp
+new file mode 100644
+index 0000000..a7ea384
+--- /dev/null
++++ b/src/ui/vulkan/gpu_report.cpp
+@@ -0,0 +1,741 @@
++// Copyright 2026 Fable II Recomp contributors.
++// Released under the BSD license; see LICENSE in the SDK root.
++#include <rex/ui/vulkan/gpu_report.h>
++
++#include <atomic>
++#include <charconv>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <system_error>
++#include <utility>
++#include <vector>
++
++#include <rex/platform.h>
++
++#if REX_PLATFORM_ANDROID
++#include <android/api-level.h>
++#include <sys/system_properties.h>
++#endif
++#if !defined(_WIN32)
++#include <unistd.h>
++#endif
++
++namespace rex::ui::vulkan::gpu_report {
++
++namespace {
++
++constexpr char kHexDigits[] = "0123456789abcdef";
++
++bool IsAsciiAlphanumeric(char c) {
++  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
++}
++
++bool IsAsciiLetter(char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
++
++// Characters that end a path in free text.
++bool EndsPath(char c) {
++  return static_cast<unsigned char>(c) <= 0x20 || c == '\'' || c == '"' || c == '(' ||
++         c == ')' || c == '<' || c == '>' || c == ',' || c == ';' || c == '[' || c == ']' ||
++         c == '{' || c == '}' || c == '|' || c == '\x7F';
++}
++
++// Whether a path may start after `previous`. Excludes word characters and the
++// characters of dates and versions ("07/26/23", "1.2/3"). A colon is allowed,
++// for labels such as "Driver Path:/vendor/...".
++bool CanPrecedePath(char previous) {
++  return !(IsAsciiAlphanumeric(previous) || previous == '.' || previous == '_' ||
++           previous == '-' || previous == '/' || previous == '\\' || previous == '~' ||
++           previous == '%' || previous == '@');
++}
++
++bool StartsWithIgnoringCase(std::string_view text, std::string_view prefix) {
++  if (text.size() < prefix.size()) {
++    return false;
++  }
++  for (size_t i = 0; i < prefix.size(); ++i) {
++    char c = text[i];
++    if (c >= 'A' && c <= 'Z') {
++      c = char(c - 'A' + 'a');
++    }
++    if (c != prefix[i]) {
++      return false;
++    }
++  }
++  return true;
++}
++
++// Returns whether an absolute path starts at text[i].
++bool PathStartsAt(std::string_view text, size_t i) {
++  if (i && !CanPrecedePath(text[i - 1])) {
++    return false;
++  }
++  const auto at = [&](size_t k) { return i + k < text.size() ? text[i + k] : '\0'; };
++  const auto is_separator = [](char c) { return c == '/' || c == '\\'; };
++  // "file:///data/...". Other URLs ("https://...") aren't host paths.
++  if (StartsWithIgnoringCase(text.substr(i), "file://")) {
++    return true;
++  }
++  // "/vendor/lib64", but not a lone "/" between words, or the "//" of a URL.
++  if (at(0) == '/') {
++    return at(1) != '\0' && !EndsPath(at(1)) && at(1) != '/';
++  }
++  // "~/.cache".
++  if (at(0) == '~') {
++    return at(1) == '/';
++  }
++  // "\\server\share".
++  if (at(0) == '\\') {
++    return at(1) == '\\';
++  }
++  // "C:\Users" or "d:/work".
++  return IsAsciiLetter(at(0)) && at(1) == ':' && is_separator(at(2));
++}
++
++// The decimal array index in `segment`, or SIZE_MAX.
++size_t ParseIndex(std::string_view segment) {
++  if (segment.empty() || segment.size() > 9) {
++    return SIZE_MAX;
++  }
++  size_t index = 0;
++  for (char c : segment) {
++    if (c < '0' || c > '9') {
++      return SIZE_MAX;
++    }
++    index = index * 10 + size_t(c - '0');
++  }
++  return index;
++}
++
++// Whether `path` is non-empty and has no empty segments.
++bool IsValidPath(std::string_view path) {
++  if (path.empty() || path.front() == '.' || path.back() == '.') {
++    return false;
++  }
++  return path.find("..") == std::string_view::npos;
++}
++
++}  // namespace
++
++void AppendJsonString(std::string& out, std::string_view value) {
++  out.reserve(out.size() + value.size() + 2);
++  out += '"';
++  const size_t size = value.size();
++  size_t i = 0;
++  while (i < size) {
++    const auto c = static_cast<unsigned char>(value[i]);
++    if (c < 0x80) {
++      switch (c) {
++        case '"':
++          out += "\\\"";
++          break;
++        case '\\':
++          out += "\\\\";
++          break;
++        case '\b':
++          out += "\\b";
++          break;
++        case '\f':
++          out += "\\f";
++          break;
++        case '\n':
++          out += "\\n";
++          break;
++        case '\r':
++          out += "\\r";
++          break;
++        case '\t':
++          out += "\\t";
++          break;
++        default:
++          if (c < 0x20 || c == 0x7F) {
++            out += "\\u00";
++            out += kHexDigits[c >> 4];
++            out += kHexDigits[c & 0xF];
++          } else {
++            out += char(c);
++          }
++          break;
++      }
++      ++i;
++      continue;
++    }
++    // A multi-byte sequence. The bounds of the second byte exclude overlong
++    // forms, UTF-16 surrogates and code points above U+10FFFF (Unicode table
++    // 3-7, "Well-Formed UTF-8 Byte Sequences").
++    size_t length = 0;
++    unsigned char second_low = 0x80, second_high = 0xBF;
++    if (c >= 0xC2 && c <= 0xDF) {
++      length = 2;
++    } else if (c >= 0xE0 && c <= 0xEF) {
++      length = 3;
++      if (c == 0xE0) {
++        second_low = 0xA0;
++      } else if (c == 0xED) {
++        second_high = 0x9F;
++      }
++    } else if (c >= 0xF0 && c <= 0xF4) {
++      length = 4;
++      if (c == 0xF0) {
++        second_low = 0x90;
++      } else if (c == 0xF4) {
++        second_high = 0x8F;
++      }
++    }
++    size_t well_formed = length ? 1 : 0;
++    while (well_formed < length && i + well_formed < size) {
++      const auto next = static_cast<unsigned char>(value[i + well_formed]);
++      const unsigned char low = well_formed == 1 ? second_low : 0x80;
++      const unsigned char high = well_formed == 1 ? second_high : 0xBF;
++      if (next < low || next > high) {
++        break;
++      }
++      ++well_formed;
++    }
++    if (length && well_formed == length) {
++      out.append(value.substr(i, length));
++      i += length;
++    } else {
++      // One U+FFFD for the maximal well-formed prefix, or for the single byte.
++      out += "\\ufffd";
++      i += well_formed ? well_formed : 1;
++    }
++  }
++  out += '"';
++}
++
++std::string ScrubHostPaths(std::string_view text) {
++  std::string scrubbed;
++  scrubbed.reserve(text.size());
++  size_t i = 0;
++  while (i < text.size()) {
++    if (PathStartsAt(text, i)) {
++      scrubbed += "<path>";
++      while (i < text.size() && !EndsPath(text[i])) {
++        ++i;
++      }
++      continue;
++    }
++    scrubbed += text[i++];
++  }
++  return scrubbed;
++}
++
++std::string FormatVulkanVersion(uint32_t version) {
++  return std::to_string((version >> 22) & 0x7F) + '.' + std::to_string((version >> 12) & 0x3FF) +
++         '.' + std::to_string(version & 0xFFF);
++}
++
++struct Document::Node {
++  enum class Type : uint8_t {
++    kNull,
++    kBool,
++    kInteger,
++    kUnsigned,
++    kDouble,
++    kString,
++    kArray,
++    kObject,
++  };
++
++  Type type = Type::kNull;
++  bool bool_value = false;
++  int64_t integer_value = 0;
++  uint64_t unsigned_value = 0;
++  double double_value = 0.0;
++  std::string string_value;
++  // Object member names, parallel to `children`.
++  std::vector<std::string> keys;
++  // Object member values or array items.
++  std::vector<Node> children;
++
++  static Node Object() {
++    Node node;
++    node.type = Type::kObject;
++    return node;
++  }
++
++  Node* FindMember(std::string_view key) {
++    for (size_t i = 0; i < keys.size(); ++i) {
++      if (keys[i] == key) {
++        return &children[i];
++      }
++    }
++    return nullptr;
++  }
++
++  // Sets the member, keeping its position if it exists.
++  Node& SetMember(std::string_view key, Node value) {
++    if (Node* existing = FindMember(key)) {
++      *existing = std::move(value);
++      return *existing;
++    }
++    keys.emplace_back(key);
++    children.push_back(std::move(value));
++    return children.back();
++  }
++
++  // The node at `path`, creating objects on the way if `create`. Null if the
++  // path is invalid, or missing and not created.
++  Node* Resolve(std::string_view path, bool create) {
++    if (!IsValidPath(path)) {
++      return nullptr;
++    }
++    Node* node = this;
++    size_t start = 0;
++    for (;;) {
++      const size_t dot = path.find('.', start);
++      const std::string_view segment =
++          path.substr(start, dot == std::string_view::npos ? std::string_view::npos : dot - start);
++      if (node->type == Type::kArray && ParseIndex(segment) != SIZE_MAX) {
++        const size_t index = ParseIndex(segment);
++        if (index >= node->children.size()) {
++          return nullptr;
++        }
++        node = &node->children[index];
++      } else {
++        if (node->type != Type::kObject) {
++          if (!create) {
++            return nullptr;
++          }
++          *node = Object();
++        }
++        Node* member = node->FindMember(segment);
++        if (!member) {
++          if (!create) {
++            return nullptr;
++          }
++          member = &node->SetMember(segment, Node());
++        }
++        node = member;
++      }
++      if (dot == std::string_view::npos) {
++        return node;
++      }
++      start = dot + 1;
++    }
++  }
++
++  void AppendJson(std::string& out, size_t indent) const {
++    switch (type) {
++      case Type::kNull:
++        out += "null";
++        break;
++      case Type::kBool:
++        out += bool_value ? "true" : "false";
++        break;
++      case Type::kInteger:
++      case Type::kUnsigned:
++      case Type::kDouble: {
++        char buffer[64];
++        std::to_chars_result result;
++        if (type == Type::kInteger) {
++          result = std::to_chars(buffer, buffer + sizeof(buffer), integer_value);
++        } else if (type == Type::kUnsigned) {
++          result = std::to_chars(buffer, buffer + sizeof(buffer), unsigned_value);
++        } else {
++          result = std::to_chars(buffer, buffer + sizeof(buffer), double_value);
++        }
++        if (result.ec == std::errc()) {
++          out.append(buffer, result.ptr);
++        } else {
++          out += "null";
++        }
++      } break;
++      case Type::kString:
++        AppendJsonString(out, string_value);
++        break;
++      case Type::kArray:
++      case Type::kObject: {
++        const bool is_object = type == Type::kObject;
++        if (children.empty()) {
++          out += is_object ? "{}" : "[]";
++          break;
++        }
++        out += is_object ? '{' : '[';
++        for (size_t i = 0; i < children.size(); ++i) {
++          out += i ? ",\n" : "\n";
++          out.append(indent + 2, ' ');
++          if (is_object) {
++            AppendJsonString(out, keys[i]);
++            out += ": ";
++          }
++          children[i].AppendJson(out, indent + 2);
++        }
++        out += '\n';
++        out.append(indent, ' ');
++        out += is_object ? '}' : ']';
++      } break;
++    }
++  }
++};
++
++Document::Document() : root_(std::make_unique<Node>(Node::Object())) {}
++Document::~Document() = default;
++Document::Document(Document&&) noexcept = default;
++Document& Document::operator=(Document&&) noexcept = default;
++
++void Document::SetString(std::string_view path, std::string_view value) {
++  if (Node* node = root_->Resolve(path, true)) {
++    *node = Node();
++    node->type = Node::Type::kString;
++    node->string_value = value;
++  }
++}
++
++void Document::SetInteger(std::string_view path, int64_t value) {
++  if (Node* node = root_->Resolve(path, true)) {
++    *node = Node();
++    node->type = Node::Type::kInteger;
++    node->integer_value = value;
++  }
++}
++
++void Document::SetUnsigned(std::string_view path, uint64_t value) {
++  if (Node* node = root_->Resolve(path, true)) {
++    *node = Node();
++    node->type = Node::Type::kUnsigned;
++    node->unsigned_value = value;
++  }
++}
++
++void Document::SetDouble(std::string_view path, double value) {
++  if (!std::isfinite(value)) {
++    SetNull(path);
++    return;
++  }
++  if (Node* node = root_->Resolve(path, true)) {
++    *node = Node();
++    node->type = Node::Type::kDouble;
++    node->double_value = value;
++  }
++}
++
++void Document::SetBool(std::string_view path, bool value) {
++  if (Node* node = root_->Resolve(path, true)) {
++    *node = Node();
++    node->type = Node::Type::kBool;
++    node->bool_value = value;
++  }
++}
++
++void Document::SetNull(std::string_view path) {
++  if (Node* node = root_->Resolve(path, true)) {
++    *node = Node();
++  }
++}
++
++void Document::SetEnum(std::string_view path, int64_t value, std::string_view name) {
++  if (Node* node = root_->Resolve(path, true)) {
++    *node = Node::Object();
++    Node& value_node = node->SetMember("value", Node());
++    value_node.type = Node::Type::kInteger;
++    value_node.integer_value = value;
++    Node& name_node = node->SetMember("name", Node());
++    name_node.type = Node::Type::kString;
++    name_node.string_value = name;
++  }
++}
++
++void Document::SetEmptyArray(std::string_view path) {
++  if (Node* node = root_->Resolve(path, true)) {
++    *node = Node();
++    node->type = Node::Type::kArray;
++  }
++}
++
++void Document::AppendToArray(std::string_view path, std::string_view value) {
++  if (Node* node = root_->Resolve(path, true)) {
++    if (node->type != Node::Type::kArray) {
++      *node = Node();
++      node->type = Node::Type::kArray;
++    }
++    Node item;
++    item.type = Node::Type::kString;
++    item.string_value = value;
++    node->children.push_back(std::move(item));
++  }
++}
++
++size_t Document::AppendObjectToArray(std::string_view path) {
++  Node* node = root_->Resolve(path, true);
++  if (!node) {
++    return SIZE_MAX;
++  }
++  if (node->type != Node::Type::kArray) {
++    *node = Node();
++    node->type = Node::Type::kArray;
++  }
++  node->children.push_back(Node::Object());
++  return node->children.size() - 1;
++}
++
++void Document::Remove(std::string_view path) {
++  if (!IsValidPath(path)) {
++    return;
++  }
++  const size_t dot = path.rfind('.');
++  Node* parent = dot == std::string_view::npos ? root_.get()
++                                               : root_->Resolve(path.substr(0, dot), false);
++  if (!parent) {
++    return;
++  }
++  const std::string_view last = dot == std::string_view::npos ? path : path.substr(dot + 1);
++  if (parent->type == Node::Type::kObject) {
++    for (size_t i = 0; i < parent->keys.size(); ++i) {
++      if (parent->keys[i] == last) {
++        parent->keys.erase(parent->keys.begin() + i);
++        parent->children.erase(parent->children.begin() + i);
++        return;
++      }
++    }
++  } else if (parent->type == Node::Type::kArray) {
++    const size_t index = ParseIndex(last);
++    if (index < parent->children.size()) {
++      parent->children.erase(parent->children.begin() + index);
++    }
++  }
++}
++
++void Document::SetFailure(std::string_view stage, int32_t vk_result,
++                          std::string_view vk_result_name, std::string_view detail) {
++  SetFailure(stage, detail);
++  SetEnum("failure.vk_result", vk_result, vk_result_name);
++}
++
++void Document::SetFailure(std::string_view stage, std::string_view detail) {
++  // Replaces any earlier failure, keeping its position.
++  root_->SetMember("failure", Node::Object());
++  SetString("failure.stage", stage);
++  SetNull("failure.vk_result");
++  SetString("failure.detail", detail);
++}
++
++void Document::ClearFailure() { Remove("failure"); }
++
++bool Document::HasFailure() const { return root_->FindMember("failure") != nullptr; }
++
++std::string Document::ToJson() const {
++  std::string json;
++  root_->AppendJson(json, 0);
++  json += '\n';
++  return json;
++}
++
++bool WriteFileAtomically(const std::filesystem::path& path, std::string_view contents) {
++  std::filesystem::path temp_path = path;
++  temp_path += ".tmp";
++#ifdef _WIN32
++  std::FILE* file = _wfopen(temp_path.c_str(), L"wb");
++#else
++  std::FILE* file = std::fopen(temp_path.c_str(), "wb");
++#endif
++  if (!file) {
++    return false;
++  }
++  bool written = std::fwrite(contents.data(), 1, contents.size(), file) == contents.size();
++  written = std::fflush(file) == 0 && written;
++#if !defined(_WIN32)
++  // So a crash or power loss right after the rename can't leave an empty file.
++  written = written && fsync(fileno(file)) == 0;
++#endif
++  written = std::fclose(file) == 0 && written;
++  std::error_code ec;
++  if (written) {
++    std::filesystem::rename(temp_path, path, ec);
++    written = !ec;
++  }
++  if (!written) {
++    std::filesystem::remove(temp_path, ec);
++  }
++  return written;
++}
++
++namespace {
++
++struct Report {
++  std::mutex mutex;
++  Document document;
++};
++
++std::atomic<bool> report_complete{false};
++
++// REX_ANDROID_STORAGE_DIR when first used, or null if unset or empty.
++const std::string* StorageDirectory() {
++  static const std::string* const directory = []() -> const std::string* {
++    const char* value = std::getenv("REX_ANDROID_STORAGE_DIR");
++    return value && *value ? new std::string(value) : nullptr;
++  }();
++  return directory;
++}
++
++#if REX_PLATFORM_ANDROID
++void RecordAndroidProperty(Document& document, std::string_view path, const char* name) {
++  // Only these read-only build properties are recorded. None of them is a
++  // serial number or an ID.
++  char value[PROP_VALUE_MAX] = {};
++  const int length = __system_property_get(name, value);
++  if (length > 0) {
++    document.SetString(path, std::string_view(value, strnlen(value, sizeof(value))));
++  } else {
++    document.SetNull(path);
++  }
++}
++#endif
++
++void RecordHost([[maybe_unused]] Document& document) {
++#if REX_PLATFORM_ANDROID
++  const long page_size = sysconf(_SC_PAGESIZE);
++  if (page_size > 0) {
++    document.SetInteger("host.page_size", page_size);
++  } else {
++    document.SetNull("host.page_size");
++  }
++  const int api_level = android_get_device_api_level();
++  if (api_level > 0) {
++    document.SetInteger("host.android_api_level", api_level);
++  } else {
++    document.SetNull("host.android_api_level");
++  }
++  RecordAndroidProperty(document, "host.manufacturer", "ro.product.manufacturer");
++  RecordAndroidProperty(document, "host.model", "ro.product.model");
++  // Since Android 12. Null where the vendor doesn't set it.
++  RecordAndroidProperty(document, "host.soc_model", "ro.soc.model");
++#endif
++}
++
++// Never destroyed, so late failure reports during shutdown stay safe.
++Report* GetReport() {
++  if (!StorageDirectory()) {
++    return nullptr;
++  }
++  static Report* const report = [] {
++    auto* new_report = new Report();
++    new_report->document.SetInteger("schema_version", kSchemaVersion);
++    RecordHost(new_report->document);
++    return new_report;
++  }();
++  return report;
++}
++
++bool FlushLocked(Report& report) {
++  return WriteFileAtomically(std::filesystem::path(*StorageDirectory()) / kFileName,
++                             report.document.ToJson());
++}
++
++}  // namespace
++
++bool IsEnabled() { return StorageDirectory() != nullptr; }
++
++#define REX_GPU_REPORT_WITH_LOCK(statement)              \
++  if (Report* report = GetReport()) {                    \
++    std::lock_guard<std::mutex> lock(report->mutex);     \
++    statement;                                           \
++  }
++
++void SetString(std::string_view path, std::string_view value) {
++  REX_GPU_REPORT_WITH_LOCK(report->document.SetString(path, value))
++}
++
++void SetBool(std::string_view path, bool value) {
++  REX_GPU_REPORT_WITH_LOCK(report->document.SetBool(path, value))
++}
++
++void SetNull(std::string_view path) { REX_GPU_REPORT_WITH_LOCK(report->document.SetNull(path)) }
++
++void SetEnum(std::string_view path, int64_t value, std::string_view name) {
++  REX_GPU_REPORT_WITH_LOCK(report->document.SetEnum(path, value, name))
++}
++
++void SetEmptyArray(std::string_view path) {
++  REX_GPU_REPORT_WITH_LOCK(report->document.SetEmptyArray(path))
++}
++
++void AppendToArray(std::string_view path, std::string_view value) {
++  REX_GPU_REPORT_WITH_LOCK(report->document.AppendToArray(path, value))
++}
++
++size_t AppendObjectToArray(std::string_view path) {
++  REX_GPU_REPORT_WITH_LOCK(return report->document.AppendObjectToArray(path))
++  return SIZE_MAX;
++}
++
++void Remove(std::string_view path) { REX_GPU_REPORT_WITH_LOCK(report->document.Remove(path)) }
++
++void SetNumberImpl(std::string_view path, int64_t value) {
++  REX_GPU_REPORT_WITH_LOCK(report->document.SetInteger(path, value))
++}
++
++void SetNumberImpl(std::string_view path, uint64_t value) {
++  REX_GPU_REPORT_WITH_LOCK(report->document.SetUnsigned(path, value))
++}
++
++void SetNumberImpl(std::string_view path, double value) {
++  REX_GPU_REPORT_WITH_LOCK(report->document.SetDouble(path, value))
++}
++
++void SetFailure(std::string_view stage, int32_t vk_result, std::string_view vk_result_name,
++                std::string_view detail) {
++  REX_GPU_REPORT_WITH_LOCK({
++    report->document.SetFailure(stage, vk_result, vk_result_name, detail);
++    report_complete.store(false, std::memory_order_release);
++  })
++}
++
++void SetFailure(std::string_view stage, std::string_view detail) {
++  REX_GPU_REPORT_WITH_LOCK({
++    report->document.SetFailure(stage, detail);
++    report_complete.store(false, std::memory_order_release);
++  })
++}
++
++bool ReportFailure(std::string_view stage, int32_t vk_result, std::string_view vk_result_name,
++                   std::string_view detail) {
++  REX_GPU_REPORT_WITH_LOCK({
++    report->document.SetFailure(stage, vk_result, vk_result_name, detail);
++    report_complete.store(false, std::memory_order_release);
++    return FlushLocked(*report);
++  })
++  return false;
++}
++
++bool ReportFailure(std::string_view stage, std::string_view detail) {
++  REX_GPU_REPORT_WITH_LOCK({
++    report->document.SetFailure(stage, detail);
++    report_complete.store(false, std::memory_order_release);
++    return FlushLocked(*report);
++  })
++  return false;
++}
++
++bool Flush() {
++  REX_GPU_REPORT_WITH_LOCK(return FlushLocked(*report))
++  return false;
++}
++
++bool FlushComplete() {
++  REX_GPU_REPORT_WITH_LOCK({
++    report->document.ClearFailure();
++    const bool written = FlushLocked(*report);
++    // Complete even if the write failed, so swapchain recreation doesn't
++    // retry it every time.
++    report_complete.store(true, std::memory_order_release);
++    return written;
++  })
++  return false;
++}
++
++bool IsComplete() {
++  return !StorageDirectory() || report_complete.load(std::memory_order_acquire);
++}
++
++std::string ToJson() {
++  REX_GPU_REPORT_WITH_LOCK(return report->document.ToJson())
++  return {};
++}
++
++#undef REX_GPU_REPORT_WITH_LOCK
++
++}  // namespace rex::ui::vulkan::gpu_report
 diff --git a/src/ui/vulkan/vulkan_device.cpp b/src/ui/vulkan/vulkan_device.cpp
-index 8197bb4..57549ab 100644
+index 8197bb4..fe455b4 100644
 --- a/src/ui/vulkan/vulkan_device.cpp
 +++ b/src/ui/vulkan/vulkan_device.cpp
-@@ -22,6 +22,9 @@
+@@ -21,7 +21,11 @@
+ #include <rex/platform.h>
  #include <rex/string.h>
  #include <rex/ui/vulkan/device.h>
++#include <rex/ui/vulkan/gpu_report.h>
  
 +REXCVAR_DEFINE_BOOL(vulkan_robust_buffer_access, true, "UI/Vulkan",
 +                    "Enable robustBufferAccess (bounds-checked buffer loads; slow on some "
@@ -5894,19 +6822,425 @@ index 8197bb4..57549ab 100644
  REXCVAR_DEFINE_BOOL(vulkan_require_fragment_stores_and_atomics, true, "UI/Vulkan",
                      "Deprecated and ignored for parity; fragmentStoresAndAtomics is always "
                      "required for Vulkan GPU emulation")
-@@ -628,6 +631,10 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -45,6 +49,80 @@ namespace rex {
+ namespace ui {
+ namespace vulkan {
+ 
++namespace {
++// Writes gpu_report.json with a device failure that has a VkResult.
++void ReportVkFailure(VkResult result, std::string_view detail) {
++  gpu_report::ReportFailure("device", int32_t(result), vk::to_string(vk::Result(result)), detail);
++}
++
++// A fixed-size string from the driver, which may lack its terminator.
++template <size_t Size>
++std::string_view FixedString(const char (&chars)[Size]) {
++  return std::string_view(chars, strnlen(chars, Size));
++}
++}  // namespace
++
++// The Vulkan 1.0 limits and features the device code reads, in logging order.
++// L(name) is a numeric limit, E(name, type) a flags limit, F(name) a feature.
++// They are recorded in gpu_report.json as soon as they are queried, so a
++// device rejected for a missing feature still has them in its report.
++#define XE_UI_VULKAN_LIMIT_LIST(L, E)                                                             \
++  L(maxImageDimension2D)                                                                          \
++  L(maxImageDimension3D)                                                                          \
++  L(maxImageDimensionCube)                                                                        \
++  L(maxImageArrayLayers)                                                                          \
++  L(maxStorageBufferRange)                                                                        \
++  L(maxSamplerAllocationCount)                                                                    \
++  L(maxPerStageDescriptorSamplers)                                                                \
++  L(maxPerStageDescriptorStorageBuffers)                                                          \
++  L(maxPerStageDescriptorSampledImages)                                                           \
++  L(maxPerStageResources)                                                                         \
++  L(maxVertexOutputComponents)                                                                    \
++  L(maxTessellationEvaluationOutputComponents)                                                    \
++  L(maxGeometryInputComponents)                                                                   \
++  L(maxGeometryOutputComponents)                                                                  \
++  L(maxFragmentInputComponents)                                                                   \
++  L(maxFragmentCombinedOutputResources)                                                           \
++  L(maxSamplerAnisotropy)                                                                         \
++  L(maxViewportDimensions[0])                                                                     \
++  L(maxViewportDimensions[1])                                                                     \
++  L(minUniformBufferOffsetAlignment)                                                              \
++  L(minStorageBufferOffsetAlignment)                                                              \
++  L(maxFramebufferWidth)                                                                          \
++  L(maxFramebufferHeight)                                                                         \
++  E(framebufferColorSampleCounts, SampleCountFlags)                                               \
++  E(framebufferDepthSampleCounts, SampleCountFlags)                                               \
++  E(framebufferStencilSampleCounts, SampleCountFlags)                                             \
++  E(framebufferNoAttachmentsSampleCounts, SampleCountFlags)                                       \
++  E(sampledImageColorSampleCounts, SampleCountFlags)                                              \
++  E(sampledImageIntegerSampleCounts, SampleCountFlags)                                            \
++  E(sampledImageDepthSampleCounts, SampleCountFlags)                                              \
++  E(sampledImageStencilSampleCounts, SampleCountFlags)                                            \
++  L(standardSampleLocations)                                                                      \
++  L(optimalBufferCopyOffsetAlignment)                                                             \
++  L(optimalBufferCopyRowPitchAlignment)                                                           \
++  L(nonCoherentAtomSize)
++#define XE_UI_VULKAN_FEATURE_LIST(F)                                                              \
++  F(robustBufferAccess)                                                                           \
++  F(fullDrawIndexUint32)                                                                          \
++  F(independentBlend)                                                                             \
++  F(geometryShader)                                                                               \
++  F(tessellationShader)                                                                           \
++  F(sampleRateShading)                                                                            \
++  F(depthClamp)                                                                                   \
++  F(fillModeNonSolid)                                                                             \
++  F(samplerAnisotropy)                                                                            \
++  F(occlusionQueryPrecise)                                                                        \
++  F(vertexPipelineStoresAndAtomics)                                                               \
++  F(fragmentStoresAndAtomics)                                                                     \
++  F(shaderClipDistance)                                                                           \
++  F(shaderCullDistance)                                                                           \
++  F(sparseBinding)                                                                                \
++  F(sparseResidencyBuffer)
++#define XE_UI_VULKAN_RECORD_FEATURE(name, supported, enabled)                     \
++  gpu_report::SetBool("vulkan.device.features." #name ".supported", (supported)); \
++  gpu_report::SetBool("vulkan.device.features." #name ".enabled", (enabled));
++
+ template <typename Structure, VkStructureType StructureType>
+ struct VulkanFeatures {
+   Structure supported = {StructureType};
+@@ -92,6 +170,35 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+   VkPhysicalDeviceFeatures supported_features = {};
+   ifn.vkGetPhysicalDeviceFeatures(physical_device, &supported_features);
+ 
++  // Replaces what an earlier, unsuitable physical device recorded.
++  gpu_report::Remove("vulkan.device");
++  gpu_report::SetString("vulkan.device.name",
++                        gpu_report::ScrubHostPaths(FixedString(properties.deviceName)));
++  gpu_report::SetNumber("vulkan.device.vendor_id", properties.vendorID);
++  gpu_report::SetNumber("vulkan.device.device_id", properties.deviceID);
++  gpu_report::SetEnum("vulkan.device.device_type", properties.deviceType,
++                      vk::to_string(vk::PhysicalDeviceType(properties.deviceType)));
++  gpu_report::SetString("vulkan.device.api_version",
++                        gpu_report::FormatVulkanVersion(properties.apiVersion));
++  gpu_report::SetString("vulkan.device.supported_api_version",
++                        gpu_report::FormatVulkanVersion(unclamped_api_version));
++  // Vendor-specific encoding, so recorded as is.
++  gpu_report::SetNumber("vulkan.device.driver_version", properties.driverVersion);
++#define XE_UI_VULKAN_RECORD_LIMIT(name) \
++  gpu_report::SetNumber("vulkan.device.limits." #name, properties.limits.name);
++#define XE_UI_VULKAN_RECORD_ENUM_LIMIT(name, type) XE_UI_VULKAN_RECORD_LIMIT(name)
++  XE_UI_VULKAN_LIMIT_LIST(XE_UI_VULKAN_RECORD_LIMIT, XE_UI_VULKAN_RECORD_ENUM_LIMIT)
++#undef XE_UI_VULKAN_RECORD_LIMIT
++#undef XE_UI_VULKAN_RECORD_ENUM_LIMIT
++  if (with_gpu_emulation) {
++    // Not enabled unless the device is created. Recorded again below with the
++    // final values.
++#define XE_UI_VULKAN_RECORD_SUPPORTED_FEATURE(name) \
++  XE_UI_VULKAN_RECORD_FEATURE(name, supported_features.name != VK_FALSE, false)
++    XE_UI_VULKAN_FEATURE_LIST(XE_UI_VULKAN_RECORD_SUPPORTED_FEATURE)
++#undef XE_UI_VULKAN_RECORD_SUPPORTED_FEATURE
++  }
++
+   if (with_gpu_emulation) {
+     if (!supported_features.independentBlend) {
+       // Not trivial to work around:
+@@ -107,6 +214,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+           "Vulkan device '{}' doesn't support the independentBlend feature "
+           "required for GPU emulation",
+           properties.deviceName);
++      gpu_report::ReportFailure("device", "independentBlend isn't supported");
+       return nullptr;
+     }
+     if (!supported_features.fragmentStoresAndAtomics) {
+@@ -114,6 +222,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+           "Vulkan device '{}' doesn't support fragmentStoresAndAtomics, which "
+           "is required for Vulkan GPU emulation parity",
+           properties.deviceName);
++      gpu_report::ReportFailure("device", "fragmentStoresAndAtomics isn't supported");
+       return nullptr;
+     }
+     if (!supported_features.vertexPipelineStoresAndAtomics) {
+@@ -121,6 +230,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+           "Vulkan device '{}' doesn't support vertexPipelineStoresAndAtomics, which "
+           "is required for Vulkan GPU emulation parity",
+           properties.deviceName);
++      gpu_report::ReportFailure("device", "vertexPipelineStoresAndAtomics isn't supported");
+       return nullptr;
+     }
+     if (REXCVAR_GET(vulkan_require_geometry_shader) && !supported_features.geometryShader) {
+@@ -128,6 +238,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+           "Vulkan device '{}' doesn't support geometryShader, but "
+           "vulkan_require_geometry_shader=true",
+           properties.deviceName);
++      gpu_report::ReportFailure("device",
++                                "geometryShader isn't supported and vulkan_require_geometry_shader "
++                                "is true");
+       return nullptr;
+     }
+     if (REXCVAR_GET(vulkan_require_fill_mode_non_solid) && !supported_features.fillModeNonSolid) {
+@@ -135,6 +248,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+           "Vulkan device '{}' doesn't support fillModeNonSolid, but "
+           "vulkan_require_fill_mode_non_solid=true",
+           properties.deviceName);
++      gpu_report::ReportFailure("device",
++                                "fillModeNonSolid isn't supported and "
++                                "vulkan_require_fill_mode_non_solid is true");
+       return nullptr;
+     }
+   }
+@@ -256,18 +372,23 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+     if (get_supported_extension_count_result != VK_SUCCESS &&
+         get_supported_extension_count_result != VK_INCOMPLETE) {
+       REXLOG_WARN("Failed to get the Vulkan device '{}' extension count", properties.deviceName);
++      ReportVkFailure(get_supported_extension_count_result, "vkEnumerateDeviceExtensionProperties");
+       return nullptr;
+     }
++    gpu_report::SetEmptyArray("vulkan.device.extensions.available");
+     if (supported_extension_count) {
+       std::vector<VkExtensionProperties> supported_extensions(supported_extension_count);
+-      if (ifn.vkEnumerateDeviceExtensionProperties(physical_device, nullptr,
+-                                                   &supported_extension_count,
+-                                                   supported_extensions.data()) != VK_SUCCESS) {
++      const VkResult get_supported_extensions_result = ifn.vkEnumerateDeviceExtensionProperties(
++          physical_device, nullptr, &supported_extension_count, supported_extensions.data());
++      if (get_supported_extensions_result != VK_SUCCESS) {
+         REXLOG_WARN("Failed to get the Vulkan device '{}' extensions", properties.deviceName);
++        ReportVkFailure(get_supported_extensions_result, "vkEnumerateDeviceExtensionProperties");
+         return nullptr;
+       }
+       assert_true(supported_extension_count == supported_extensions.size());
+       for (const VkExtensionProperties& supported_extension : supported_extensions) {
++        gpu_report::AppendToArray("vulkan.device.extensions.available",
++                                  FixedString(supported_extension.extensionName));
+         const auto requested_extension_it =
+             requested_extensions.find(supported_extension.extensionName);
+         if (requested_extension_it == requested_extensions.cend()) {
+@@ -282,8 +403,14 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+     }
+   }
+ 
++  gpu_report::SetEmptyArray("vulkan.device.extensions.enabled");
++  for (const char* enabled_extension : enabled_extensions) {
++    gpu_report::AppendToArray("vulkan.device.extensions.enabled", enabled_extension);
++  }
++
+   if (with_swapchain && !device->extensions_.ext_KHR_swapchain) {
+     REXLOG_WARN("Vulkan device '{}' doesn't support swapchains", properties.deviceName);
++    gpu_report::ReportFailure("device", "VK_KHR_swapchain isn't supported");
+     return nullptr;
+   }
+ 
+@@ -436,6 +563,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+         "Vulkan device '{}' doesn't provide a graphics and compute queue "
+         "family",
+         properties.deviceName);
++    gpu_report::ReportFailure("device", "no graphics and compute queue family");
+     return nullptr;
+   }
+ 
+@@ -444,6 +572,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+         "Vulkan device '{}' doesn't provide a queue family that supports "
+         "presentation",
+         properties.deviceName);
++    gpu_report::ReportFailure("device", "no queue family that supports presentation");
+     return nullptr;
+   }
+ 
+@@ -549,32 +678,45 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+   VkPhysicalDeviceFeatures enabled_features = {};
+   device_create_info.pEnabledFeatures = &enabled_features;
+ 
++  // The feature and property macros also record their values in
++  // gpu_report.json (limits were recorded when queried), so the report lists
++  // exactly what this code reads.
+ #define XE_UI_VULKAN_LIMIT(name)                     \
+   device->properties_.name = properties.limits.name; \
+   REXLOG_INFO("* " #name ": {}", properties.limits.name);
+ #define XE_UI_VULKAN_ENUM_LIMIT(name, type)          \
+   device->properties_.name = properties.limits.name; \
+   REXLOG_INFO("* " #name ": {}", vk::to_string(vk::type(properties.limits.name)));
+-#define XE_UI_VULKAN_FEATURE(name)                    \
+-  enabled_features.name = supported_features.name;    \
+-  device->properties_.name = supported_features.name; \
+-  if (supported_features.name) {                      \
+-    REXLOG_INFO("* " #name);                          \
+-  }
+-#define XE_UI_VULKAN_PROPERTY_2(structure, name) \
+-  device->properties_.name = structure.name;     \
++#define XE_UI_VULKAN_FEATURE(name)                                                \
++  enabled_features.name = supported_features.name;                                \
++  device->properties_.name = supported_features.name;                             \
++  XE_UI_VULKAN_RECORD_FEATURE(name, supported_features.name != VK_FALSE,          \
++                              enabled_features.name != VK_FALSE)                  \
++  if (supported_features.name) {                                                  \
++    REXLOG_INFO("* " #name);                                                      \
++  }
++#define XE_UI_VULKAN_PROPERTY_2(structure, name)                                  \
++  device->properties_.name = structure.name;                                      \
++  gpu_report::SetNumber("vulkan.device.properties." #name, structure.name);       \
+   REXLOG_INFO("* " #name ": {}", structure.name);
+-#define XE_UI_VULKAN_ENUM_PROPERTY_2(structure, name, type) \
+-  device->properties_.name = structure.name;                \
++#define XE_UI_VULKAN_ENUM_PROPERTY_2(structure, name, type)                       \
++  device->properties_.name = structure.name;                                      \
++  gpu_report::SetEnum("vulkan.device.properties." #name, structure.name,          \
++                      vk::to_string(vk::type(structure.name)));                   \
+   REXLOG_INFO("* " #name ": {}", vk::to_string(vk::type(structure.name)));
+-#define XE_UI_VULKAN_FEATURE_2(structure, name)        \
+-  structure.enabled.name = structure.supported.name;   \
+-  device->properties_.name = structure.supported.name; \
+-  if (structure.supported.name) {                      \
+-    REXLOG_INFO("* " #name);                           \
+-  }
+-#define XE_UI_VULKAN_FEATURE_IMPLIED(name) \
+-  device->properties_.name = true;         \
++#define XE_UI_VULKAN_FEATURE_2(structure, name)                                   \
++  structure.enabled.name = structure.supported.name;                              \
++  device->properties_.name = structure.supported.name;                            \
++  XE_UI_VULKAN_RECORD_FEATURE(name, structure.supported.name != VK_FALSE,         \
++                              structure.enabled.name != VK_FALSE)                 \
++  if (structure.supported.name) {                                                 \
++    REXLOG_INFO("* " #name);                                                      \
++  }
++// Implied features have nothing to enable.
++#define XE_UI_VULKAN_FEATURE_IMPLIED(name)                                        \
++  device->properties_.name = true;                                                \
++  XE_UI_VULKAN_RECORD_FEATURE(name, true, true)                                   \
++  gpu_report::SetBool("vulkan.device.features." #name ".implied", true);          \
+   REXLOG_INFO("* " #name);
+ 
+   if (ext_1_2_KHR_driver_properties) {
+@@ -588,61 +730,37 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+                 properties_1_2_KHR_driver_properties.conformanceVersion.minor,
+                 properties_1_2_KHR_driver_properties.conformanceVersion.subminor,
+                 properties_1_2_KHR_driver_properties.conformanceVersion.patch);
++    // driverInfo can name files on the device, such as the driver library.
++    gpu_report::SetString("vulkan.device.properties.driverName",
++                          gpu_report::ScrubHostPaths(
++                              FixedString(properties_1_2_KHR_driver_properties.driverName)));
++    gpu_report::SetString("vulkan.device.properties.driverInfo",
++                          gpu_report::ScrubHostPaths(
++                              FixedString(properties_1_2_KHR_driver_properties.driverInfo)));
++    const VkConformanceVersion& conformance_version =
++        properties_1_2_KHR_driver_properties.conformanceVersion;
++    gpu_report::SetString("vulkan.device.properties.conformanceVersion",
++                          std::to_string(conformance_version.major) + '.' +
++                              std::to_string(conformance_version.minor) + '.' +
++                              std::to_string(conformance_version.subminor) + '.' +
++                              std::to_string(conformance_version.patch));
++  } else {
++    // VK_KHR_driver_properties isn't available.
++    gpu_report::SetNull("vulkan.device.properties.driverID");
++    gpu_report::SetNull("vulkan.device.properties.driverName");
++    gpu_report::SetNull("vulkan.device.properties.driverInfo");
++    gpu_report::SetNull("vulkan.device.properties.conformanceVersion");
+   }
+ 
+-  XE_UI_VULKAN_LIMIT(maxImageDimension2D)
+-  XE_UI_VULKAN_LIMIT(maxImageDimension3D)
+-  XE_UI_VULKAN_LIMIT(maxImageDimensionCube)
+-  XE_UI_VULKAN_LIMIT(maxImageArrayLayers)
+-  XE_UI_VULKAN_LIMIT(maxStorageBufferRange)
+-  XE_UI_VULKAN_LIMIT(maxSamplerAllocationCount)
+-  XE_UI_VULKAN_LIMIT(maxPerStageDescriptorSamplers)
+-  XE_UI_VULKAN_LIMIT(maxPerStageDescriptorStorageBuffers)
+-  XE_UI_VULKAN_LIMIT(maxPerStageDescriptorSampledImages)
+-  XE_UI_VULKAN_LIMIT(maxPerStageResources)
+-  XE_UI_VULKAN_LIMIT(maxVertexOutputComponents)
+-  XE_UI_VULKAN_LIMIT(maxTessellationEvaluationOutputComponents)
+-  XE_UI_VULKAN_LIMIT(maxGeometryInputComponents)
+-  XE_UI_VULKAN_LIMIT(maxGeometryOutputComponents)
+-  XE_UI_VULKAN_LIMIT(maxFragmentInputComponents)
+-  XE_UI_VULKAN_LIMIT(maxFragmentCombinedOutputResources)
+-  XE_UI_VULKAN_LIMIT(maxSamplerAnisotropy)
+-  XE_UI_VULKAN_LIMIT(maxViewportDimensions[0])
+-  XE_UI_VULKAN_LIMIT(maxViewportDimensions[1])
+-  XE_UI_VULKAN_LIMIT(minUniformBufferOffsetAlignment)
+-  XE_UI_VULKAN_LIMIT(minStorageBufferOffsetAlignment)
+-  XE_UI_VULKAN_LIMIT(maxFramebufferWidth)
+-  XE_UI_VULKAN_LIMIT(maxFramebufferHeight)
+-  XE_UI_VULKAN_ENUM_LIMIT(framebufferColorSampleCounts, SampleCountFlags)
+-  XE_UI_VULKAN_ENUM_LIMIT(framebufferDepthSampleCounts, SampleCountFlags)
+-  XE_UI_VULKAN_ENUM_LIMIT(framebufferStencilSampleCounts, SampleCountFlags)
+-  XE_UI_VULKAN_ENUM_LIMIT(framebufferNoAttachmentsSampleCounts, SampleCountFlags)
+-  XE_UI_VULKAN_ENUM_LIMIT(sampledImageColorSampleCounts, SampleCountFlags)
+-  XE_UI_VULKAN_ENUM_LIMIT(sampledImageIntegerSampleCounts, SampleCountFlags)
+-  XE_UI_VULKAN_ENUM_LIMIT(sampledImageDepthSampleCounts, SampleCountFlags)
+-  XE_UI_VULKAN_ENUM_LIMIT(sampledImageStencilSampleCounts, SampleCountFlags)
+-  XE_UI_VULKAN_LIMIT(standardSampleLocations)
+-  XE_UI_VULKAN_LIMIT(optimalBufferCopyOffsetAlignment)
+-  XE_UI_VULKAN_LIMIT(optimalBufferCopyRowPitchAlignment)
+-  XE_UI_VULKAN_LIMIT(nonCoherentAtomSize)
++  XE_UI_VULKAN_LIMIT_LIST(XE_UI_VULKAN_LIMIT, XE_UI_VULKAN_ENUM_LIMIT)
  
    if (with_gpu_emulation) {
-     XE_UI_VULKAN_FEATURE(robustBufferAccess)
+-    XE_UI_VULKAN_FEATURE(robustBufferAccess)
+-    XE_UI_VULKAN_FEATURE(fullDrawIndexUint32)
+-    XE_UI_VULKAN_FEATURE(independentBlend)
+-    XE_UI_VULKAN_FEATURE(geometryShader)
+-    XE_UI_VULKAN_FEATURE(tessellationShader)
+-    XE_UI_VULKAN_FEATURE(sampleRateShading)
+-    XE_UI_VULKAN_FEATURE(depthClamp)
+-    XE_UI_VULKAN_FEATURE(fillModeNonSolid)
+-    XE_UI_VULKAN_FEATURE(samplerAnisotropy)
+-    XE_UI_VULKAN_FEATURE(occlusionQueryPrecise)
+-    XE_UI_VULKAN_FEATURE(vertexPipelineStoresAndAtomics)
+-    XE_UI_VULKAN_FEATURE(fragmentStoresAndAtomics)
+-    XE_UI_VULKAN_FEATURE(shaderClipDistance)
+-    XE_UI_VULKAN_FEATURE(shaderCullDistance)
+-    XE_UI_VULKAN_FEATURE(sparseBinding)
+-    XE_UI_VULKAN_FEATURE(sparseResidencyBuffer)
++    XE_UI_VULKAN_FEATURE_LIST(XE_UI_VULKAN_FEATURE)
 +    if (!REXCVAR_GET(vulkan_robust_buffer_access)) {
 +      enabled_features.robustBufferAccess = VK_FALSE;
++      gpu_report::SetBool("vulkan.device.features.robustBufferAccess.enabled", false);
 +      REXLOG_INFO("  (robustBufferAccess disabled by vulkan_robust_buffer_access)");
 +    }
-     XE_UI_VULKAN_FEATURE(fullDrawIndexUint32)
-     XE_UI_VULKAN_FEATURE(independentBlend)
-     XE_UI_VULKAN_FEATURE(geometryShader)
+   }
+ 
+   if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
+@@ -747,6 +865,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+         "Failed to create a Vulkan logical device from the physical device "
+         "'{}': {}",
+         properties.deviceName, vk::to_string(vk::Result(device_create_result)));
++    ReportVkFailure(device_create_result, "vkCreateDevice");
+     return nullptr;
+   }
+ 
+@@ -809,6 +928,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+   if (!functions_loaded) {
+     REXLOG_ERROR("Failed to get all Vulkan device function pointers for '{}'",
+                  properties.deviceName);
++    gpu_report::ReportFailure("device", "couldn't get all Vulkan device function pointers");
+     return nullptr;
+   }
+ 
+@@ -829,6 +949,17 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+ 
+   VkPhysicalDeviceMemoryProperties memory_properties;
+   ifn.vkGetPhysicalDeviceMemoryProperties(physical_device, &memory_properties);
++  gpu_report::SetEmptyArray("vulkan.device.memory_heaps");
++  for (uint32_t memory_heap_index = 0; memory_heap_index < memory_properties.memoryHeapCount;
++       ++memory_heap_index) {
++    const VkMemoryHeap& memory_heap = memory_properties.memoryHeaps[memory_heap_index];
++    const std::string heap_path =
++        "vulkan.device.memory_heaps." +
++        std::to_string(gpu_report::AppendObjectToArray("vulkan.device.memory_heaps"));
++    gpu_report::SetNumber(heap_path + ".size", memory_heap.size);
++    gpu_report::SetEnum(heap_path + ".flags", memory_heap.flags,
++                        vk::to_string(vk::MemoryHeapFlags(memory_heap.flags)));
++  }
+   for (uint32_t memory_type_index = 0; memory_type_index < memory_properties.memoryTypeCount;
+        ++memory_type_index) {
+     const uint32_t memory_type_bit = uint32_t(1) << memory_type_index;
+@@ -864,6 +995,10 @@ VulkanDevice::VulkanDevice(const VulkanInstance* const vulkan_instance,
+   assert_not_null(physical_device);
+ }
+ 
++#undef XE_UI_VULKAN_LIMIT_LIST
++#undef XE_UI_VULKAN_FEATURE_LIST
++#undef XE_UI_VULKAN_RECORD_FEATURE
++
+ }  // namespace vulkan
+ }  // namespace ui
+ }  // namespace rex
 diff --git a/src/ui/vulkan/vulkan_instance.cpp b/src/ui/vulkan/vulkan_instance.cpp
-index 914b311..5996f64 100644
+index 914b311..47d8730 100644
 --- a/src/ui/vulkan/vulkan_instance.cpp
 +++ b/src/ui/vulkan/vulkan_instance.cpp
 @@ -9,6 +9,7 @@
@@ -5917,7 +7251,15 @@ index 914b311..5996f64 100644
  #include <sstream>
  #include <string>
  #include <unordered_map>
-@@ -25,12 +26,181 @@
+@@ -18,6 +19,7 @@
+ #include <rex/cvar.h>
+ #include <rex/logging.h>
+ #include <rex/platform.h>
++#include <rex/ui/vulkan/gpu_report.h>
+ #include <rex/ui/vulkan/instance.h>
+ #include <rex/ui/vulkan/presenter.h>
+ 
+@@ -25,12 +27,192 @@
  #include "vulkan_moltenvk.h"
  #endif
  
@@ -5949,6 +7291,13 @@ index 914b311..5996f64 100644
  namespace ui {
  namespace vulkan {
  
++namespace {
++// Writes gpu_report.json with a failure that has a VkResult.
++void ReportVkFailure(std::string_view stage, VkResult result, std::string_view detail) {
++  gpu_report::ReportFailure(stage, int32_t(result), vk::to_string(vk::Result(result)), detail);
++}
++}  // namespace
++
 +#if REX_PLATFORM_ANDROID
 +namespace {
 +// Percent-encodes a driver name into a single path component. The encoding is
@@ -6035,6 +7384,7 @@ index 914b311..5996f64 100644
 +  const char* internal_storage = SDL_GetAndroidInternalStoragePath();
 +  if (!internal_storage) {
 +    REXLOG_ERROR("Custom Vulkan driver: no internal storage path");
++    gpu_report::SetString("vulkan.custom_driver.error", "no internal storage path");
 +    return false;
 +  }
 +  std::filesystem::path driver_dir =
@@ -6064,6 +7414,7 @@ index 914b311..5996f64 100644
 +  }
 +  if (library_name.empty()) {
 +    REXLOG_ERROR("Custom Vulkan driver: no driver library in {}", driver_dir.string());
++    gpu_report::SetString("vulkan.custom_driver.error", "no driver library");
 +    return false;
 +  }
 +  // The hooks are in the same directory as this library.
@@ -6071,6 +7422,7 @@ index 914b311..5996f64 100644
 +  if (!dladdr(reinterpret_cast<void*>(&LoadAndroidCustomDriver), &self_info) ||
 +      !self_info.dli_fname) {
 +    REXLOG_ERROR("Custom Vulkan driver: couldn't locate the native library directory");
++    gpu_report::SetString("vulkan.custom_driver.error", "native library directory not found");
 +    return false;
 +  }
 +  std::string hook_dir = std::filesystem::path(self_info.dli_fname).parent_path().string() + "/";
@@ -6086,6 +7438,7 @@ index 914b311..5996f64 100644
 +    }
 +    REXLOG_ERROR("Custom Vulkan driver: adrenotools failed to load {}{}", driver_dir_string,
 +                 library_name);
++    gpu_report::SetString("vulkan.custom_driver.error", "adrenotools failed to load the driver");
 +    return false;
 +  }
 +  loader.Adopt(handle);
@@ -6099,22 +7452,152 @@ index 914b311..5996f64 100644
  std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
                                                         const bool try_enable_validation) {
    std::unique_ptr<VulkanInstance> vulkan_instance(new VulkanInstance());
-@@ -75,6 +245,10 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+@@ -75,9 +257,22 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
      return nullptr;
    }
  #else
 +#if REX_PLATFORM_ANDROID
++  // The cvar names a directory under gpu_drivers. Scrubbed in case it holds a
++  // path.
++  gpu_report::SetString("vulkan.custom_driver.cvar",
++                        gpu_report::ScrubHostPaths(REXCVAR_GET(vulkan_android_custom_driver)));
 +  loader_loaded = LoadAndroidCustomDriver(vulkan_instance->loader_);
++  gpu_report::SetBool("vulkan.custom_driver.loaded", loader_loaded);
++  gpu_report::SetString("vulkan.loader", loader_loaded ? "custom" : "system");
 +  if (!loader_loaded)
++#else
++  gpu_report::SetString("vulkan.loader", "system");
 +#endif
    loader_loaded = vulkan_instance->loader_.Load(platform::lib_names::kVulkanLoader);
    if (!loader_loaded) {
      REXLOG_ERROR("Failed to load {}", platform::lib_names::kVulkanLoader);
++    gpu_report::ReportFailure("instance", "couldn't load the Vulkan loader library");
+     return nullptr;
+   }
+ #endif
+@@ -89,6 +284,7 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+ #undef XE_VULKAN_LOAD_LOADER_FUNCTION
+   if (!functions_loaded) {
+     REXLOG_ERROR("Failed to get Vulkan loader function pointers");
++    gpu_report::ReportFailure("instance", "couldn't get the Vulkan loader function pointers");
+     return nullptr;
+   }
+ 
+@@ -106,6 +302,7 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+     REXLOG_ERROR(
+         "Failed to get Vulkan global function pointers via "
+         "vkGetInstanceProcAddr");
++    gpu_report::ReportFailure("instance", "couldn't get the Vulkan global function pointers");
+     return nullptr;
+   }
+   // Available since Vulkan 1.1. If this is nullptr, it's a Vulkan 1.0 instance.
+@@ -117,6 +314,8 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+   if (ifn.vkEnumerateInstanceVersion) {
+     ifn.vkEnumerateInstanceVersion(&vulkan_instance->api_version_);
+   }
++  gpu_report::SetString("vulkan.instance.api_version",
++                        gpu_report::FormatVulkanVersion(vulkan_instance->api_version_));
+ 
+   // Enable extensions and layers.
+ 
+@@ -178,6 +377,8 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+     if (get_supported_implementation_extension_count_result != VK_SUCCESS &&
+         get_supported_implementation_extension_count_result != VK_INCOMPLETE) {
+       REXLOG_WARN("Failed to get the Vulkan instance extension count");
++      ReportVkFailure("instance", get_supported_implementation_extension_count_result,
++                      "vkEnumerateInstanceExtensionProperties");
+       return nullptr;
+     }
+     if (supported_implementation_extension_count) {
+@@ -191,6 +392,8 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+       }
+       if (get_supported_implementation_extensions_result != VK_SUCCESS) {
+         REXLOG_WARN("Failed to get the Vulkan instance extensions");
++        ReportVkFailure("instance", get_supported_implementation_extensions_result,
++                        "vkEnumerateInstanceExtensionProperties");
+         return nullptr;
+       }
+     }
+@@ -381,6 +584,7 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+   if (instance_create_result != VK_SUCCESS) {
+     REXLOG_ERROR("Failed to create a Vulkan instance: {}",
+                  vk::to_string(vk::Result(instance_create_result)));
++    ReportVkFailure("instance", instance_create_result, "vkCreateInstance");
+     return nullptr;
+   }
+ 
+@@ -450,6 +654,7 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+ 
+   if (!functions_loaded) {
+     REXLOG_ERROR("Failed to get all Vulkan instance function pointers");
++    gpu_report::ReportFailure("instance", "couldn't get all Vulkan instance function pointers");
+     return nullptr;
+   }
+ 
+@@ -458,6 +663,7 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+   if (with_surface &&
+       !VulkanPresenter::GetSurfaceTypesSupportedByInstance(vulkan_instance->extensions_)) {
+     REXLOG_ERROR("The Vulkan instance doesn't support surface types used by Xenia");
++    gpu_report::ReportFailure("instance", "the Vulkan instance supports no usable surface type");
+     return nullptr;
+   }
+ 
+@@ -467,14 +673,20 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+               VK_VERSION_MAJOR(vulkan_instance->api_version_),
+               VK_VERSION_MINOR(vulkan_instance->api_version_),
+               VK_VERSION_PATCH(vulkan_instance->api_version_));
++  gpu_report::SetEmptyArray("vulkan.instance.enabled_layers");
+   for (uint32_t enabled_layer_index = 0;
+        enabled_layer_index < instance_create_info.enabledLayerCount; ++enabled_layer_index) {
+     REXLOG_INFO("* {}", instance_create_info.ppEnabledLayerNames[enabled_layer_index]);
++    gpu_report::AppendToArray("vulkan.instance.enabled_layers",
++                              instance_create_info.ppEnabledLayerNames[enabled_layer_index]);
+   }
++  gpu_report::SetEmptyArray("vulkan.instance.enabled_extensions");
+   for (uint32_t enabled_extension_index = 0;
+        enabled_extension_index < instance_create_info.enabledExtensionCount;
+        ++enabled_extension_index) {
+     REXLOG_INFO("* {}", instance_create_info.ppEnabledExtensionNames[enabled_extension_index]);
++    gpu_report::AppendToArray("vulkan.instance.enabled_extensions",
++                              instance_create_info.ppEnabledExtensionNames[enabled_extension_index]);
+   }
+ 
+   // Create the debug messenger if requested and available.
+@@ -542,9 +754,14 @@ void VulkanInstance::EnumeratePhysicalDevices(
+     uint32_t physical_device_count = 0;
+     const VkResult get_physical_device_count_result =
+         functions_.vkEnumeratePhysicalDevices(instance_, &physical_device_count, nullptr);
+-    if ((get_physical_device_count_result != VK_SUCCESS &&
+-         get_physical_device_count_result != VK_INCOMPLETE) ||
+-        !physical_device_count) {
++    if (get_physical_device_count_result != VK_SUCCESS &&
++        get_physical_device_count_result != VK_INCOMPLETE) {
++      ReportVkFailure("device", get_physical_device_count_result, "vkEnumeratePhysicalDevices");
++      return;
++    }
++    if (!physical_device_count) {
++      gpu_report::SetNumber("vulkan.physical_device_count", 0);
++      gpu_report::ReportFailure("device", "no Vulkan physical devices");
+       return;
+     }
+     physical_devices_out.resize(physical_device_count);
+@@ -555,6 +772,11 @@ void VulkanInstance::EnumeratePhysicalDevices(
+     }
+     physical_devices_out.resize(get_physical_devices_result == VK_SUCCESS ? physical_device_count
+                                                                           : 0);
++    if (get_physical_devices_result != VK_SUCCESS) {
++      ReportVkFailure("device", get_physical_devices_result, "vkEnumeratePhysicalDevices");
++    } else {
++      gpu_report::SetNumber("vulkan.physical_device_count", physical_device_count);
++    }
+     return;
+   }
+ }
 diff --git a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
-index ae59ca8..6557a56 100644
+index ae59ca8..a1ac2b6 100644
 --- a/src/ui/vulkan/vulkan_presenter.cpp
 +++ b/src/ui/vulkan/vulkan_presenter.cpp
-@@ -10,6 +10,7 @@
+@@ -10,12 +10,14 @@
   */
  
  #include <algorithm>
@@ -6122,10 +7605,181 @@ index ae59ca8..6557a56 100644
  #include <atomic>
  #include <cstddef>
  #include <cstdint>
-@@ -1221,6 +1222,18 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+ #include <cmath>
+ #include <cstring>
+ #include <memory>
++#include <string>
+ #include <utility>
+ #include <vector>
+ 
+@@ -24,6 +26,7 @@
+ #include <rex/logging.h>
+ #include <rex/math.h>
+ #include <rex/platform.h>
++#include <rex/ui/vulkan/gpu_report.h>
+ #include <rex/ui/vulkan/presenter.h>
+ #include <rex/ui/vulkan/util.h>
+ 
+@@ -62,6 +65,13 @@ namespace rex {
+ namespace ui {
+ namespace vulkan {
+ 
++namespace {
++// Writes gpu_report.json with a surface or swapchain failure.
++void ReportVkFailure(std::string_view stage, VkResult result, std::string_view detail) {
++  gpu_report::ReportFailure(stage, int32_t(result), vk::to_string(vk::Result(result)), detail);
++}
++}  // namespace
++
+ #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
+ namespace {
+ 
+@@ -792,6 +802,7 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
+       REXLOG_ERROR(
+           "VulkanPresenter: Tried to create a Vulkan surface for an "
+           "unsupported Xenia surface type");
++      gpu_report::ReportFailure("surface", "unsupported surface type");
+       return SurfacePaintConnectResult::kFailureSurfaceUnusable;
+     }
+     VkResult vulkan_surface_create_result = VK_ERROR_UNKNOWN;
+@@ -863,10 +874,12 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
+         REXLOG_ERROR(
+             "VulkanPresenter: Tried to create a Vulkan surface for an "
+             "unknown Xenia surface type");
++        gpu_report::ReportFailure("surface", "unknown surface type");
+         return SurfacePaintConnectResult::kFailureSurfaceUnusable;
+     }
+     if (vulkan_surface_create_result != VK_SUCCESS) {
+       REXLOG_ERROR("VulkanPresenter: Failed to create a Vulkan surface");
++      ReportVkFailure("surface", vulkan_surface_create_result, "vkCreate*SurfaceKHR");
+       return SurfacePaintConnectResult::kFailure;
+     }
+     bool surface_unusable;
+@@ -947,11 +960,13 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
+     render_pass_create_info.dependencyCount = uint32_t(rex::countof(render_pass_dependencies));
+     render_pass_create_info.pDependencies = render_pass_dependencies;
+     VkRenderPass new_render_pass;
+-    if (dfn.vkCreateRenderPass(device, &render_pass_create_info, nullptr, &new_render_pass) !=
+-        VK_SUCCESS) {
++    const VkResult render_pass_create_result =
++        dfn.vkCreateRenderPass(device, &render_pass_create_info, nullptr, &new_render_pass);
++    if (render_pass_create_result != VK_SUCCESS) {
+       REXLOG_ERROR(
+           "VulkanPresenter: Failed to create the render pass for drawing to "
+           "swapchain images");
++      ReportVkFailure("swapchain", render_pass_create_result, "vkCreateRenderPass");
+       paint_context_.DestroySwapchainAndVulkanSurface();
+       return SurfacePaintConnectResult::kFailure;
+     }
+@@ -984,6 +999,7 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
+   }
+   if (swapchain_images_get_result != VK_SUCCESS) {
+     REXLOG_ERROR("VulkanPresenter: Failed to get swapchain images");
++    ReportVkFailure("swapchain", swapchain_images_get_result, "vkGetSwapchainImagesKHR");
+     paint_context_.DestroySwapchainAndVulkanSurface();
+     return SurfacePaintConnectResult::kFailure;
+   }
+@@ -1019,16 +1035,20 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
+   framebuffer_create_info.layers = 1;
+   for (VkImage image : paint_context_.swapchain_images) {
+     image_view_create_info.image = image;
+-    if (dfn.vkCreateImageView(device, &image_view_create_info, nullptr, &image_view) !=
+-        VK_SUCCESS) {
++    const VkResult image_view_create_result =
++        dfn.vkCreateImageView(device, &image_view_create_info, nullptr, &image_view);
++    if (image_view_create_result != VK_SUCCESS) {
+       REXLOG_ERROR("VulkanPresenter: Failed to create a swapchain image view");
++      ReportVkFailure("swapchain", image_view_create_result, "vkCreateImageView");
+       paint_context_.DestroySwapchainAndVulkanSurface();
+       return SurfacePaintConnectResult::kFailure;
+     }
+     VkFramebuffer framebuffer;
+-    if (dfn.vkCreateFramebuffer(device, &framebuffer_create_info, nullptr, &framebuffer) !=
+-        VK_SUCCESS) {
++    const VkResult framebuffer_create_result =
++        dfn.vkCreateFramebuffer(device, &framebuffer_create_info, nullptr, &framebuffer);
++    if (framebuffer_create_result != VK_SUCCESS) {
+       REXLOG_ERROR("VulkanPresenter: Failed to create a swapchain framebuffer");
++      ReportVkFailure("swapchain", framebuffer_create_result, "vkCreateFramebuffer");
+       dfn.vkDestroyImageView(device, image_view, nullptr);
+       paint_context_.DestroySwapchainAndVulkanSurface();
+       return SurfacePaintConnectResult::kFailure;
+@@ -1117,14 +1137,43 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+   const VulkanDevice::Functions& dfn = vulkan_device->functions();
+   const VkDevice device = vulkan_device->device();
+ 
++  // Surface and swapchain facts go to gpu_report.json until the first
++  // successful swapchain creation (and again after a failure). Failures are
++  // always reported.
++  const bool record_report = !gpu_report::IsComplete();
++
+   // Get surface capabilities.
+   VkSurfaceCapabilitiesKHR surface_capabilities;
+-  if (ifn.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface,
+-                                                    &surface_capabilities) != VK_SUCCESS) {
++  const VkResult surface_capabilities_get_result =
++      ifn.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface,
++                                                    &surface_capabilities);
++  if (surface_capabilities_get_result != VK_SUCCESS) {
+     REXLOG_ERROR("VulkanPresenter: Failed to get Vulkan surface capabilities");
++    ReportVkFailure("swapchain", surface_capabilities_get_result,
++                    "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+     // Some strange error, try again later.
+     return VK_NULL_HANDLE;
+   }
++  if (record_report) {
++    gpu_report::Remove("vulkan.surface");
++    gpu_report::Remove("vulkan.swapchain");
++    // A max_image_count of 0 means no limit.
++    gpu_report::SetNumber("vulkan.surface.min_image_count", surface_capabilities.minImageCount);
++    gpu_report::SetNumber("vulkan.surface.max_image_count", surface_capabilities.maxImageCount);
++    gpu_report::SetNumber("vulkan.surface.current_extent.width",
++                          surface_capabilities.currentExtent.width);
++    gpu_report::SetNumber("vulkan.surface.current_extent.height",
++                          surface_capabilities.currentExtent.height);
++    gpu_report::SetEnum(
++        "vulkan.surface.current_transform", surface_capabilities.currentTransform,
++        vk::to_string(vk::SurfaceTransformFlagBitsKHR(surface_capabilities.currentTransform)));
++    gpu_report::SetEnum(
++        "vulkan.surface.supported_transforms", surface_capabilities.supportedTransforms,
++        vk::to_string(vk::SurfaceTransformFlagsKHR(surface_capabilities.supportedTransforms)));
++    gpu_report::SetEnum(
++        "vulkan.surface.supported_composite_alpha", surface_capabilities.supportedCompositeAlpha,
++        vk::to_string(vk::CompositeAlphaFlagsKHR(surface_capabilities.supportedCompositeAlpha)));
++  }
+ 
+   // First, check if the surface is not zero-area because in this case, the rest
+   // of the fields in theory may not be informative as the surface doesn't need
+@@ -1192,6 +1241,9 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+     REXLOG_ERROR(
+         "VulkanPresenter: The surface doesn't support identity or "
+         "window-system-controlled transform");
++    gpu_report::ReportFailure("swapchain",
++                              "the surface supports neither the identity nor the inherited "
++                              "transform");
+     return VK_NULL_HANDLE;
+   }
+ 
+@@ -1221,6 +1273,34 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
      // specification violation).
      surface_formats.clear();
    }
++  if (record_report) {
++    if (surface_formats_get_result == VK_SUCCESS) {
++      gpu_report::SetEmptyArray("vulkan.surface.formats");
++      for (const VkSurfaceFormatKHR& surface_format : surface_formats) {
++        const std::string format_path =
++            "vulkan.surface.formats." +
++            std::to_string(gpu_report::AppendObjectToArray("vulkan.surface.formats"));
++        gpu_report::SetEnum(format_path + ".format", surface_format.format,
++                            vk::to_string(vk::Format(surface_format.format)));
++        gpu_report::SetEnum(format_path + ".color_space", surface_format.colorSpace,
++                            vk::to_string(vk::ColorSpaceKHR(surface_format.colorSpace)));
++      }
++    } else {
++      gpu_report::SetNull("vulkan.surface.formats");
++    }
++  }
 +  // TEMPDIAG: log the full surface format list once.
 +  {
 +    static bool tmp_fmt_logged = false;
@@ -6141,10 +7795,24 @@ index ae59ca8..6557a56 100644
  #if REX_PLATFORM_ANDROID
    // Android uses R8G8B8A8.
    static const VkFormat kFormat8888Primary = VK_FORMAT_R8G8B8A8_UNORM;
-@@ -1316,6 +1329,18 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+@@ -1315,6 +1395,31 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+     // Assuming FIFO only (required everywhere) in case of an error.
      present_modes.clear();
    }
- 
++  if (record_report) {
++    if (present_modes_get_result == VK_SUCCESS) {
++      gpu_report::SetEmptyArray("vulkan.surface.present_modes");
++      for (const VkPresentModeKHR present_mode : present_modes) {
++        gpu_report::SetEnum(
++            "vulkan.surface.present_modes." +
++                std::to_string(gpu_report::AppendObjectToArray("vulkan.surface.present_modes")),
++            present_mode, vk::to_string(vk::PresentModeKHR(present_mode)));
++      }
++    } else {
++      gpu_report::SetNull("vulkan.surface.present_modes");
++    }
++  }
++
 +  // TEMPDIAG: log the full present mode list once.
 +  {
 +    static bool tmp_mode_logged = false;
@@ -6156,11 +7824,18 @@ index ae59ca8..6557a56 100644
 +      }
 +    }
 +  }
-+
+ 
    // Create the swapchain.
    VkSwapchainCreateInfoKHR swapchain_create_info;
-   swapchain_create_info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
-@@ -1381,6 +1406,10 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+@@ -1371,6 +1476,7 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+       REXLOG_ERROR(
+           "VulkanPresenter: The surface doesn't support any composite alpha "
+           "mode");
++      gpu_report::ReportFailure("swapchain", "the surface supports no composite alpha mode");
+       return VK_NULL_HANDLE;
+     }
+     swapchain_create_info.compositeAlpha =
+@@ -1381,6 +1487,10 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
    // interfering with GPU command processing, and also to allow tearing so
    // variable refresh rate may be used where it's available.
    // Note: If the priorities here are changes, update the cvar descriptions.
@@ -6171,7 +7846,42 @@ index ae59ca8..6557a56 100644
    if (REXCVAR_GET(vulkan_allow_present_mode_immediate) &&
        std::find(present_modes.cbegin(), present_modes.cend(), VK_PRESENT_MODE_IMMEDIATE_KHR) !=
            present_modes.cend()) {
-@@ -1660,6 +1689,24 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+@@ -1406,10 +1516,33 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+   swapchain_create_info.clipped = VK_TRUE;
+   swapchain_create_info.oldSwapchain = old_swapchain;
+   VkSwapchainKHR swapchain;
+-  if (dfn.vkCreateSwapchainKHR(device, &swapchain_create_info, nullptr, &swapchain) != VK_SUCCESS) {
++  const VkResult swapchain_create_result =
++      dfn.vkCreateSwapchainKHR(device, &swapchain_create_info, nullptr, &swapchain);
++  if (swapchain_create_result != VK_SUCCESS) {
+     REXLOG_ERROR("VulkanPresenter: Failed to create a swapchain");
++    ReportVkFailure("swapchain", swapchain_create_result, "vkCreateSwapchainKHR");
+     return VK_NULL_HANDLE;
+   }
++  if (record_report) {
++    gpu_report::SetEnum("vulkan.swapchain.present_mode", swapchain_create_info.presentMode,
++                        vk::to_string(vk::PresentModeKHR(swapchain_create_info.presentMode)));
++    gpu_report::SetEnum("vulkan.swapchain.format", swapchain_create_info.imageFormat,
++                        vk::to_string(vk::Format(swapchain_create_info.imageFormat)));
++    gpu_report::SetEnum("vulkan.swapchain.color_space", swapchain_create_info.imageColorSpace,
++                        vk::to_string(vk::ColorSpaceKHR(swapchain_create_info.imageColorSpace)));
++    gpu_report::SetNumber("vulkan.swapchain.min_image_count", swapchain_create_info.minImageCount);
++    gpu_report::SetNumber("vulkan.swapchain.extent.width", swapchain_create_info.imageExtent.width);
++    gpu_report::SetNumber("vulkan.swapchain.extent.height",
++                          swapchain_create_info.imageExtent.height);
++    gpu_report::SetEnum(
++        "vulkan.swapchain.pre_transform", swapchain_create_info.preTransform,
++        vk::to_string(vk::SurfaceTransformFlagBitsKHR(swapchain_create_info.preTransform)));
++    gpu_report::SetEnum(
++        "vulkan.swapchain.composite_alpha", swapchain_create_info.compositeAlpha,
++        vk::to_string(vk::CompositeAlphaFlagBitsKHR(swapchain_create_info.compositeAlpha)));
++    // Before the first frame: this is the start-up report.
++    gpu_report::FlushComplete();
++  }
+   REXLOG_INFO(
+       "VulkanPresenter: Created {}x{} swapchain with format {}, color space "
+       "{}, presentation mode {}",
+@@ -1660,6 +1793,24 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
      uint32_t guest_output_mailbox_index;
      std::unique_lock<std::mutex> guest_output_consumer_lock(ConsumeGuestOutput(
          guest_output_mailbox_index, &guest_output_properties, &guest_output_paint_config));
@@ -6196,7 +7906,7 @@ index ae59ca8..6557a56 100644
      if (guest_output_mailbox_index != UINT32_MAX) {
        assert_true(guest_output_images_[guest_output_mailbox_index].ever_successfully_refreshed);
        guest_output_image = guest_output_images_[guest_output_mailbox_index].image;
-@@ -1677,6 +1724,27 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+@@ -1677,6 +1828,27 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
          guest_output_properties, paint_context_.swapchain_extent.width,
          paint_context_.swapchain_extent.height, max_framebuffer_extent.width,
          max_framebuffer_extent.height, guest_output_paint_config);
@@ -6224,7 +7934,7 @@ index ae59ca8..6557a56 100644
      if (guest_output_flow.effect_count) {
        // Store the main target reference to the guest output image so it's not
        // destroyed while it's still potentially in use by main target painting
-@@ -2050,6 +2118,24 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+@@ -2050,6 +2222,24 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
            effect_rect_constants.y = -1.0f + float(effect_rect_y) * effect_y_to_ndc;
            effect_rect_constants.width = float(effect_rect_size.first) * effect_x_to_ndc;
            effect_rect_constants.height = float(effect_rect_size.second) * effect_y_to_ndc;
@@ -6249,7 +7959,7 @@ index ae59ca8..6557a56 100644
            dfn.vkCmdPushConstants(draw_command_buffer, guest_output_paint_pipeline_layout,
                                   VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(effect_rect_constants),
                                   &effect_rect_constants);
-@@ -2181,6 +2267,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+@@ -2181,6 +2371,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
      ExecuteUIDrawersFromUIThread(ui_draw_context);
    }
  
@@ -6257,7 +7967,7 @@ index ae59ca8..6557a56 100644
    dfn.vkCmdEndRenderPass(draw_command_buffer);
  
    dfn.vkEndCommandBuffer(draw_command_buffer);
-@@ -2238,7 +2325,8 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+@@ -2238,7 +2429,8 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
        }
      }
      if (submit_result != VK_SUCCESS) {

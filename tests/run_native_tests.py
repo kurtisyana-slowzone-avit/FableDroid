@@ -41,6 +41,15 @@ def native_tests(sdk: Path) -> list[tuple[str, list[str]]]:
             ],
         ),
         ("meter", [sdk_include, str(NATIVE / "test_guest_frame_meter.cpp")]),
+        # The GPU report's JSON encoder and file writer, without Vulkan or a GPU.
+        (
+            "gpu-report",
+            [
+                sdk_include,
+                str(NATIVE / "test_gpu_report.cpp"),
+                str(sdk / "src" / "ui" / "vulkan" / "gpu_report.cpp"),
+            ],
+        ),
         # Links the SDK's real keybinds.cpp. The extra SDK include paths are its own
         # thirdparty headers, used by its cvar and ppc/context headers. As in the
         # CMake builds, src/core holds fable2_config.h, and the SDK's logging

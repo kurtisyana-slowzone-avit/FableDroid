@@ -6061,10 +6061,10 @@ index 0000000..b1257b3
 +}  // namespace rex
 diff --git a/src/ui/vulkan/gpu_report.cpp b/src/ui/vulkan/gpu_report.cpp
 new file mode 100644
-index 0000000..5d2aedc
+index 0000000..a7ea384
 --- /dev/null
 +++ b/src/ui/vulkan/gpu_report.cpp
-@@ -0,0 +1,720 @@
+@@ -0,0 +1,741 @@
 +// Copyright 2026 Fable II Recomp contributors.
 +// Released under the BSD license; see LICENSE in the SDK root.
 +#include <rex/ui/vulkan/gpu_report.h>
@@ -6110,11 +6110,28 @@ index 0000000..5d2aedc
 +}
 +
 +// Whether a path may start after `previous`. Excludes word characters and the
-+// characters of dates, versions and URLs ("07/26/23", "1.2/3", "https://").
++// characters of dates and versions ("07/26/23", "1.2/3"). A colon is allowed,
++// for labels such as "Driver Path:/vendor/...".
 +bool CanPrecedePath(char previous) {
 +  return !(IsAsciiAlphanumeric(previous) || previous == '.' || previous == '_' ||
-+           previous == '-' || previous == '/' || previous == '\\' || previous == ':' ||
-+           previous == '~' || previous == '%' || previous == '@');
++           previous == '-' || previous == '/' || previous == '\\' || previous == '~' ||
++           previous == '%' || previous == '@');
++}
++
++bool StartsWithIgnoringCase(std::string_view text, std::string_view prefix) {
++  if (text.size() < prefix.size()) {
++    return false;
++  }
++  for (size_t i = 0; i < prefix.size(); ++i) {
++    char c = text[i];
++    if (c >= 'A' && c <= 'Z') {
++      c = char(c - 'A' + 'a');
++    }
++    if (c != prefix[i]) {
++      return false;
++    }
++  }
++  return true;
 +}
 +
 +// Returns whether an absolute path starts at text[i].
@@ -6124,7 +6141,11 @@ index 0000000..5d2aedc
 +  }
 +  const auto at = [&](size_t k) { return i + k < text.size() ? text[i + k] : '\0'; };
 +  const auto is_separator = [](char c) { return c == '/' || c == '\\'; };
-+  // "/vendor/lib64", but not a lone "/" between words.
++  // "file:///data/...". Other URLs ("https://...") aren't host paths.
++  if (StartsWithIgnoringCase(text.substr(i), "file://")) {
++    return true;
++  }
++  // "/vendor/lib64", but not a lone "/" between words, or the "//" of a URL.
 +  if (at(0) == '/') {
 +    return at(1) != '\0' && !EndsPath(at(1)) && at(1) != '/';
 +  }
@@ -6786,7 +6807,7 @@ index 0000000..5d2aedc
 +
 +}  // namespace rex::ui::vulkan::gpu_report
 diff --git a/src/ui/vulkan/vulkan_device.cpp b/src/ui/vulkan/vulkan_device.cpp
-index 8197bb4..8f8846b 100644
+index 8197bb4..fe455b4 100644
 --- a/src/ui/vulkan/vulkan_device.cpp
 +++ b/src/ui/vulkan/vulkan_device.cpp
 @@ -21,7 +21,11 @@
@@ -6801,7 +6822,7 @@ index 8197bb4..8f8846b 100644
  REXCVAR_DEFINE_BOOL(vulkan_require_fragment_stores_and_atomics, true, "UI/Vulkan",
                      "Deprecated and ignored for parity; fragmentStoresAndAtomics is always "
                      "required for Vulkan GPU emulation")
-@@ -45,6 +49,19 @@ namespace rex {
+@@ -45,6 +49,80 @@ namespace rex {
  namespace ui {
  namespace vulkan {
  
@@ -6818,10 +6839,71 @@ index 8197bb4..8f8846b 100644
 +}
 +}  // namespace
 +
++// The Vulkan 1.0 limits and features the device code reads, in logging order.
++// L(name) is a numeric limit, E(name, type) a flags limit, F(name) a feature.
++// They are recorded in gpu_report.json as soon as they are queried, so a
++// device rejected for a missing feature still has them in its report.
++#define XE_UI_VULKAN_LIMIT_LIST(L, E)                                                             \
++  L(maxImageDimension2D)                                                                          \
++  L(maxImageDimension3D)                                                                          \
++  L(maxImageDimensionCube)                                                                        \
++  L(maxImageArrayLayers)                                                                          \
++  L(maxStorageBufferRange)                                                                        \
++  L(maxSamplerAllocationCount)                                                                    \
++  L(maxPerStageDescriptorSamplers)                                                                \
++  L(maxPerStageDescriptorStorageBuffers)                                                          \
++  L(maxPerStageDescriptorSampledImages)                                                           \
++  L(maxPerStageResources)                                                                         \
++  L(maxVertexOutputComponents)                                                                    \
++  L(maxTessellationEvaluationOutputComponents)                                                    \
++  L(maxGeometryInputComponents)                                                                   \
++  L(maxGeometryOutputComponents)                                                                  \
++  L(maxFragmentInputComponents)                                                                   \
++  L(maxFragmentCombinedOutputResources)                                                           \
++  L(maxSamplerAnisotropy)                                                                         \
++  L(maxViewportDimensions[0])                                                                     \
++  L(maxViewportDimensions[1])                                                                     \
++  L(minUniformBufferOffsetAlignment)                                                              \
++  L(minStorageBufferOffsetAlignment)                                                              \
++  L(maxFramebufferWidth)                                                                          \
++  L(maxFramebufferHeight)                                                                         \
++  E(framebufferColorSampleCounts, SampleCountFlags)                                               \
++  E(framebufferDepthSampleCounts, SampleCountFlags)                                               \
++  E(framebufferStencilSampleCounts, SampleCountFlags)                                             \
++  E(framebufferNoAttachmentsSampleCounts, SampleCountFlags)                                       \
++  E(sampledImageColorSampleCounts, SampleCountFlags)                                              \
++  E(sampledImageIntegerSampleCounts, SampleCountFlags)                                            \
++  E(sampledImageDepthSampleCounts, SampleCountFlags)                                              \
++  E(sampledImageStencilSampleCounts, SampleCountFlags)                                            \
++  L(standardSampleLocations)                                                                      \
++  L(optimalBufferCopyOffsetAlignment)                                                             \
++  L(optimalBufferCopyRowPitchAlignment)                                                           \
++  L(nonCoherentAtomSize)
++#define XE_UI_VULKAN_FEATURE_LIST(F)                                                              \
++  F(robustBufferAccess)                                                                           \
++  F(fullDrawIndexUint32)                                                                          \
++  F(independentBlend)                                                                             \
++  F(geometryShader)                                                                               \
++  F(tessellationShader)                                                                           \
++  F(sampleRateShading)                                                                            \
++  F(depthClamp)                                                                                   \
++  F(fillModeNonSolid)                                                                             \
++  F(samplerAnisotropy)                                                                            \
++  F(occlusionQueryPrecise)                                                                        \
++  F(vertexPipelineStoresAndAtomics)                                                               \
++  F(fragmentStoresAndAtomics)                                                                     \
++  F(shaderClipDistance)                                                                           \
++  F(shaderCullDistance)                                                                           \
++  F(sparseBinding)                                                                                \
++  F(sparseResidencyBuffer)
++#define XE_UI_VULKAN_RECORD_FEATURE(name, supported, enabled)                     \
++  gpu_report::SetBool("vulkan.device.features." #name ".supported", (supported)); \
++  gpu_report::SetBool("vulkan.device.features." #name ".enabled", (enabled));
++
  template <typename Structure, VkStructureType StructureType>
  struct VulkanFeatures {
    Structure supported = {StructureType};
-@@ -92,6 +109,21 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -92,6 +170,35 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
    VkPhysicalDeviceFeatures supported_features = {};
    ifn.vkGetPhysicalDeviceFeatures(physical_device, &supported_features);
  
@@ -6839,11 +6921,25 @@ index 8197bb4..8f8846b 100644
 +                        gpu_report::FormatVulkanVersion(unclamped_api_version));
 +  // Vendor-specific encoding, so recorded as is.
 +  gpu_report::SetNumber("vulkan.device.driver_version", properties.driverVersion);
++#define XE_UI_VULKAN_RECORD_LIMIT(name) \
++  gpu_report::SetNumber("vulkan.device.limits." #name, properties.limits.name);
++#define XE_UI_VULKAN_RECORD_ENUM_LIMIT(name, type) XE_UI_VULKAN_RECORD_LIMIT(name)
++  XE_UI_VULKAN_LIMIT_LIST(XE_UI_VULKAN_RECORD_LIMIT, XE_UI_VULKAN_RECORD_ENUM_LIMIT)
++#undef XE_UI_VULKAN_RECORD_LIMIT
++#undef XE_UI_VULKAN_RECORD_ENUM_LIMIT
++  if (with_gpu_emulation) {
++    // Not enabled unless the device is created. Recorded again below with the
++    // final values.
++#define XE_UI_VULKAN_RECORD_SUPPORTED_FEATURE(name) \
++  XE_UI_VULKAN_RECORD_FEATURE(name, supported_features.name != VK_FALSE, false)
++    XE_UI_VULKAN_FEATURE_LIST(XE_UI_VULKAN_RECORD_SUPPORTED_FEATURE)
++#undef XE_UI_VULKAN_RECORD_SUPPORTED_FEATURE
++  }
 +
    if (with_gpu_emulation) {
      if (!supported_features.independentBlend) {
        // Not trivial to work around:
-@@ -107,6 +139,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -107,6 +214,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
            "Vulkan device '{}' doesn't support the independentBlend feature "
            "required for GPU emulation",
            properties.deviceName);
@@ -6851,7 +6947,7 @@ index 8197bb4..8f8846b 100644
        return nullptr;
      }
      if (!supported_features.fragmentStoresAndAtomics) {
-@@ -114,6 +147,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -114,6 +222,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
            "Vulkan device '{}' doesn't support fragmentStoresAndAtomics, which "
            "is required for Vulkan GPU emulation parity",
            properties.deviceName);
@@ -6859,7 +6955,7 @@ index 8197bb4..8f8846b 100644
        return nullptr;
      }
      if (!supported_features.vertexPipelineStoresAndAtomics) {
-@@ -121,6 +155,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -121,6 +230,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
            "Vulkan device '{}' doesn't support vertexPipelineStoresAndAtomics, which "
            "is required for Vulkan GPU emulation parity",
            properties.deviceName);
@@ -6867,7 +6963,7 @@ index 8197bb4..8f8846b 100644
        return nullptr;
      }
      if (REXCVAR_GET(vulkan_require_geometry_shader) && !supported_features.geometryShader) {
-@@ -128,6 +163,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -128,6 +238,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
            "Vulkan device '{}' doesn't support geometryShader, but "
            "vulkan_require_geometry_shader=true",
            properties.deviceName);
@@ -6877,7 +6973,7 @@ index 8197bb4..8f8846b 100644
        return nullptr;
      }
      if (REXCVAR_GET(vulkan_require_fill_mode_non_solid) && !supported_features.fillModeNonSolid) {
-@@ -135,6 +173,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -135,6 +248,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
            "Vulkan device '{}' doesn't support fillModeNonSolid, but "
            "vulkan_require_fill_mode_non_solid=true",
            properties.deviceName);
@@ -6887,7 +6983,7 @@ index 8197bb4..8f8846b 100644
        return nullptr;
      }
    }
-@@ -256,18 +297,23 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -256,18 +372,23 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
      if (get_supported_extension_count_result != VK_SUCCESS &&
          get_supported_extension_count_result != VK_INCOMPLETE) {
        REXLOG_WARN("Failed to get the Vulkan device '{}' extension count", properties.deviceName);
@@ -6914,7 +7010,7 @@ index 8197bb4..8f8846b 100644
          const auto requested_extension_it =
              requested_extensions.find(supported_extension.extensionName);
          if (requested_extension_it == requested_extensions.cend()) {
-@@ -282,8 +328,14 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -282,8 +403,14 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
      }
    }
  
@@ -6929,7 +7025,7 @@ index 8197bb4..8f8846b 100644
      return nullptr;
    }
  
-@@ -436,6 +488,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -436,6 +563,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
          "Vulkan device '{}' doesn't provide a graphics and compute queue "
          "family",
          properties.deviceName);
@@ -6937,7 +7033,7 @@ index 8197bb4..8f8846b 100644
      return nullptr;
    }
  
-@@ -444,6 +497,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -444,6 +572,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
          "Vulkan device '{}' doesn't provide a queue family that supports "
          "presentation",
          properties.deviceName);
@@ -6945,23 +7041,18 @@ index 8197bb4..8f8846b 100644
      return nullptr;
    }
  
-@@ -549,32 +603,49 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -549,32 +678,45 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
    VkPhysicalDeviceFeatures enabled_features = {};
    device_create_info.pEnabledFeatures = &enabled_features;
  
--#define XE_UI_VULKAN_LIMIT(name)                     \
--  device->properties_.name = properties.limits.name; \
-+  // Each macro also records its value in gpu_report.json, so the report lists
-+  // exactly the limits, properties and features this code reads.
-+#define XE_UI_VULKAN_LIMIT(name)                                                  \
-+  device->properties_.name = properties.limits.name;                              \
-+  gpu_report::SetNumber("vulkan.device.limits." #name, properties.limits.name);   \
++  // The feature and property macros also record their values in
++  // gpu_report.json (limits were recorded when queried), so the report lists
++  // exactly what this code reads.
+ #define XE_UI_VULKAN_LIMIT(name)                     \
+   device->properties_.name = properties.limits.name; \
    REXLOG_INFO("* " #name ": {}", properties.limits.name);
--#define XE_UI_VULKAN_ENUM_LIMIT(name, type)          \
--  device->properties_.name = properties.limits.name; \
-+#define XE_UI_VULKAN_ENUM_LIMIT(name, type)                                       \
-+  device->properties_.name = properties.limits.name;                              \
-+  gpu_report::SetNumber("vulkan.device.limits." #name, properties.limits.name);   \
+ #define XE_UI_VULKAN_ENUM_LIMIT(name, type)          \
+   device->properties_.name = properties.limits.name; \
    REXLOG_INFO("* " #name ": {}", vk::to_string(vk::type(properties.limits.name)));
 -#define XE_UI_VULKAN_FEATURE(name)                    \
 -  enabled_features.name = supported_features.name;    \
@@ -6971,9 +7062,6 @@ index 8197bb4..8f8846b 100644
 -  }
 -#define XE_UI_VULKAN_PROPERTY_2(structure, name) \
 -  device->properties_.name = structure.name;     \
-+#define XE_UI_VULKAN_RECORD_FEATURE(name, supported, enabled)                     \
-+  gpu_report::SetBool("vulkan.device.features." #name ".supported", (supported)); \
-+  gpu_report::SetBool("vulkan.device.features." #name ".enabled", (enabled));
 +#define XE_UI_VULKAN_FEATURE(name)                                                \
 +  enabled_features.name = supported_features.name;                                \
 +  device->properties_.name = supported_features.name;                             \
@@ -7017,7 +7105,7 @@ index 8197bb4..8f8846b 100644
    REXLOG_INFO("* " #name);
  
    if (ext_1_2_KHR_driver_properties) {
-@@ -588,6 +659,26 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -588,61 +730,37 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
                  properties_1_2_KHR_driver_properties.conformanceVersion.minor,
                  properties_1_2_KHR_driver_properties.conformanceVersion.subminor,
                  properties_1_2_KHR_driver_properties.conformanceVersion.patch);
@@ -7043,28 +7131,70 @@ index 8197bb4..8f8846b 100644
 +    gpu_report::SetNull("vulkan.device.properties.conformanceVersion");
    }
  
-   XE_UI_VULKAN_LIMIT(maxImageDimension2D)
-@@ -628,6 +719,11 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+-  XE_UI_VULKAN_LIMIT(maxImageDimension2D)
+-  XE_UI_VULKAN_LIMIT(maxImageDimension3D)
+-  XE_UI_VULKAN_LIMIT(maxImageDimensionCube)
+-  XE_UI_VULKAN_LIMIT(maxImageArrayLayers)
+-  XE_UI_VULKAN_LIMIT(maxStorageBufferRange)
+-  XE_UI_VULKAN_LIMIT(maxSamplerAllocationCount)
+-  XE_UI_VULKAN_LIMIT(maxPerStageDescriptorSamplers)
+-  XE_UI_VULKAN_LIMIT(maxPerStageDescriptorStorageBuffers)
+-  XE_UI_VULKAN_LIMIT(maxPerStageDescriptorSampledImages)
+-  XE_UI_VULKAN_LIMIT(maxPerStageResources)
+-  XE_UI_VULKAN_LIMIT(maxVertexOutputComponents)
+-  XE_UI_VULKAN_LIMIT(maxTessellationEvaluationOutputComponents)
+-  XE_UI_VULKAN_LIMIT(maxGeometryInputComponents)
+-  XE_UI_VULKAN_LIMIT(maxGeometryOutputComponents)
+-  XE_UI_VULKAN_LIMIT(maxFragmentInputComponents)
+-  XE_UI_VULKAN_LIMIT(maxFragmentCombinedOutputResources)
+-  XE_UI_VULKAN_LIMIT(maxSamplerAnisotropy)
+-  XE_UI_VULKAN_LIMIT(maxViewportDimensions[0])
+-  XE_UI_VULKAN_LIMIT(maxViewportDimensions[1])
+-  XE_UI_VULKAN_LIMIT(minUniformBufferOffsetAlignment)
+-  XE_UI_VULKAN_LIMIT(minStorageBufferOffsetAlignment)
+-  XE_UI_VULKAN_LIMIT(maxFramebufferWidth)
+-  XE_UI_VULKAN_LIMIT(maxFramebufferHeight)
+-  XE_UI_VULKAN_ENUM_LIMIT(framebufferColorSampleCounts, SampleCountFlags)
+-  XE_UI_VULKAN_ENUM_LIMIT(framebufferDepthSampleCounts, SampleCountFlags)
+-  XE_UI_VULKAN_ENUM_LIMIT(framebufferStencilSampleCounts, SampleCountFlags)
+-  XE_UI_VULKAN_ENUM_LIMIT(framebufferNoAttachmentsSampleCounts, SampleCountFlags)
+-  XE_UI_VULKAN_ENUM_LIMIT(sampledImageColorSampleCounts, SampleCountFlags)
+-  XE_UI_VULKAN_ENUM_LIMIT(sampledImageIntegerSampleCounts, SampleCountFlags)
+-  XE_UI_VULKAN_ENUM_LIMIT(sampledImageDepthSampleCounts, SampleCountFlags)
+-  XE_UI_VULKAN_ENUM_LIMIT(sampledImageStencilSampleCounts, SampleCountFlags)
+-  XE_UI_VULKAN_LIMIT(standardSampleLocations)
+-  XE_UI_VULKAN_LIMIT(optimalBufferCopyOffsetAlignment)
+-  XE_UI_VULKAN_LIMIT(optimalBufferCopyRowPitchAlignment)
+-  XE_UI_VULKAN_LIMIT(nonCoherentAtomSize)
++  XE_UI_VULKAN_LIMIT_LIST(XE_UI_VULKAN_LIMIT, XE_UI_VULKAN_ENUM_LIMIT)
  
    if (with_gpu_emulation) {
-     XE_UI_VULKAN_FEATURE(robustBufferAccess)
+-    XE_UI_VULKAN_FEATURE(robustBufferAccess)
+-    XE_UI_VULKAN_FEATURE(fullDrawIndexUint32)
+-    XE_UI_VULKAN_FEATURE(independentBlend)
+-    XE_UI_VULKAN_FEATURE(geometryShader)
+-    XE_UI_VULKAN_FEATURE(tessellationShader)
+-    XE_UI_VULKAN_FEATURE(sampleRateShading)
+-    XE_UI_VULKAN_FEATURE(depthClamp)
+-    XE_UI_VULKAN_FEATURE(fillModeNonSolid)
+-    XE_UI_VULKAN_FEATURE(samplerAnisotropy)
+-    XE_UI_VULKAN_FEATURE(occlusionQueryPrecise)
+-    XE_UI_VULKAN_FEATURE(vertexPipelineStoresAndAtomics)
+-    XE_UI_VULKAN_FEATURE(fragmentStoresAndAtomics)
+-    XE_UI_VULKAN_FEATURE(shaderClipDistance)
+-    XE_UI_VULKAN_FEATURE(shaderCullDistance)
+-    XE_UI_VULKAN_FEATURE(sparseBinding)
+-    XE_UI_VULKAN_FEATURE(sparseResidencyBuffer)
++    XE_UI_VULKAN_FEATURE_LIST(XE_UI_VULKAN_FEATURE)
 +    if (!REXCVAR_GET(vulkan_robust_buffer_access)) {
 +      enabled_features.robustBufferAccess = VK_FALSE;
 +      gpu_report::SetBool("vulkan.device.features.robustBufferAccess.enabled", false);
 +      REXLOG_INFO("  (robustBufferAccess disabled by vulkan_robust_buffer_access)");
 +    }
-     XE_UI_VULKAN_FEATURE(fullDrawIndexUint32)
-     XE_UI_VULKAN_FEATURE(independentBlend)
-     XE_UI_VULKAN_FEATURE(geometryShader)
-@@ -733,6 +829,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+   }
  
- #undef XE_UI_VULKAN_LIMIT
- #undef XE_UI_VULKAN_ENUM_LIMIT
-+#undef XE_UI_VULKAN_RECORD_FEATURE
- #undef XE_UI_VULKAN_FEATURE
- #undef XE_UI_VULKAN_PROPERTY_2
- #undef XE_UI_VULKAN_ENUM_PROPERTY_2
-@@ -747,6 +844,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+   if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
+@@ -747,6 +865,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
          "Failed to create a Vulkan logical device from the physical device "
          "'{}': {}",
          properties.deviceName, vk::to_string(vk::Result(device_create_result)));
@@ -7072,7 +7202,7 @@ index 8197bb4..8f8846b 100644
      return nullptr;
    }
  
-@@ -809,6 +907,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -809,6 +928,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
    if (!functions_loaded) {
      REXLOG_ERROR("Failed to get all Vulkan device function pointers for '{}'",
                   properties.deviceName);
@@ -7080,7 +7210,7 @@ index 8197bb4..8f8846b 100644
      return nullptr;
    }
  
-@@ -829,6 +928,17 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -829,6 +949,17 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
  
    VkPhysicalDeviceMemoryProperties memory_properties;
    ifn.vkGetPhysicalDeviceMemoryProperties(physical_device, &memory_properties);
@@ -7098,6 +7228,17 @@ index 8197bb4..8f8846b 100644
    for (uint32_t memory_type_index = 0; memory_type_index < memory_properties.memoryTypeCount;
         ++memory_type_index) {
      const uint32_t memory_type_bit = uint32_t(1) << memory_type_index;
+@@ -864,6 +995,10 @@ VulkanDevice::VulkanDevice(const VulkanInstance* const vulkan_instance,
+   assert_not_null(physical_device);
+ }
+ 
++#undef XE_UI_VULKAN_LIMIT_LIST
++#undef XE_UI_VULKAN_FEATURE_LIST
++#undef XE_UI_VULKAN_RECORD_FEATURE
++
+ }  // namespace vulkan
+ }  // namespace ui
+ }  // namespace rex
 diff --git a/src/ui/vulkan/vulkan_instance.cpp b/src/ui/vulkan/vulkan_instance.cpp
 index 914b311..47d8730 100644
 --- a/src/ui/vulkan/vulkan_instance.cpp

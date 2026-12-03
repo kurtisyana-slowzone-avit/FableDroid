@@ -46,12 +46,15 @@ struct Value {
   std::string number;  // As written, to compare integers exactly.
   std::string string;
   std::vector<Value> items;
-  std::vector<std::pair<std::string, Value>> members;
+  // Object member names, parallel to `values`. A vector of pairs would need
+  // Value to be complete here.
+  std::vector<std::string> keys;
+  std::vector<Value> values;
 
   const Value* Get(std::string_view key) const {
-    for (const auto& [k, v] : members) {
-      if (k == key) {
-        return &v;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (keys[i] == key) {
+        return &values[i];
       }
     }
     return nullptr;
@@ -244,15 +247,16 @@ class Parser {
         SkipSpace();
         std::string key;
         if (!ParseString(key)) return false;
-        for (const auto& member : value.members) {
-          if (member.first == key) return false;  // Duplicate key.
+        for (const std::string& existing : value.keys) {
+          if (existing == key) return false;  // Duplicate key.
         }
         SkipSpace();
         if (!Consume(":")) return false;
         SkipSpace();
         Value child;
         if (!ParseValue(child, depth + 1)) return false;
-        value.members.emplace_back(std::move(key), std::move(child));
+        value.keys.push_back(std::move(key));
+        value.values.push_back(std::move(child));
         SkipSpace();
         if (Consume("}")) return true;
         if (!Consume(",")) return false;
@@ -466,14 +470,14 @@ void TestEmptyValues() {
   auto parsed = Parse(doc.ToJson());
   CHECK(parsed && parsed->type == Value::Type::kObject);
   if (!parsed) return;
-  CHECK(parsed->members.size() == 4);
+  CHECK(parsed->keys.size() == 4);
   const Value* e = parsed->Get("empty");
   CHECK(e && e->type == Value::Type::kString && e->string.empty());
   const Value* list = parsed->Get("list");
   CHECK(list && list->type == Value::Type::kArray && list->items.empty());
   const Value* objects = parsed->Get("objects");
   CHECK(objects && objects->items.size() == 1 &&
-        objects->items[0].type == Value::Type::kObject && objects->items[0].members.empty());
+        objects->items[0].type == Value::Type::kObject && objects->items[0].keys.empty());
   const Value* missing = parsed->Get("missing");
   CHECK(missing && missing->type == Value::Type::kNull);
 }
@@ -551,16 +555,15 @@ void TestOrderingAndTypes() {
     std::cerr << json;
     return;
   }
-  std::vector<std::string> keys;
-  for (const auto& m : parsed->members) keys.push_back(m.first);
+  const std::vector<std::string>& keys = parsed->keys;
   const std::vector<std::string> expected_keys = {"c", "a", "b", "t", "f", "min", "max",
                                                   "half", "sixteen", "nan", "inf", "u32",
                                                   "i32", "f32", "mode", "list", "heaps"};
   CHECK(keys == expected_keys);
   CHECK(parsed->Get("a")->number == "2");
   const Value* inner = parsed->Get("b")->Get("inner");
-  CHECK(inner && inner->members.size() == 2 && inner->members[0].first == "z" &&
-        inner->members[0].second.string == "z2" && inner->members[1].first == "y");
+  CHECK(inner && inner->keys.size() == 2 && inner->keys[0] == "z" &&
+        inner->values[0].string == "z2" && inner->keys[1] == "y");
   CHECK(parsed->Get("c")->type == Value::Type::kObject);
   CHECK(parsed->Get("c")->Get("d")->string == "a string replaced by an object");
   CHECK(parsed->Get("t")->boolean && !parsed->Get("f")->boolean);
@@ -596,7 +599,7 @@ void TestFailureObject() {
   const Value* failure = parsed->Get("failure");
   CHECK(failure && failure->type == Value::Type::kObject);
   if (!failure) return;
-  CHECK(failure->members.size() == 3);
+  CHECK(failure->keys.size() == 3);
   CHECK(failure->Get("stage")->string == "instance");
   CHECK(failure->Get("vk_result")->Get("value")->number == "-9");
   CHECK(failure->Get("vk_result")->Get("name")->string == "ErrorIncompatibleDriver");
@@ -625,6 +628,15 @@ void TestScrubHostPaths() {
   CHECK(gr::ScrubHostPaths("(d:/work/mesa)") == "(<path>)");
   CHECK(gr::ScrubHostPaths("cache ~/.cache/mesa") == "cache <path>");
   CHECK(gr::ScrubHostPaths("x\n/vendor/a\ny") == "x\n<path>\ny");
+  // A label without a space before the path.
+  CHECK(gr::ScrubHostPaths("Driver Path:/vendor/lib64/hw/vulkan.adreno.so") ==
+        "Driver Path:<path>");
+  CHECK(gr::ScrubHostPaths("cache:/data/user/0/com.example/cache") == "cache:<path>");
+  CHECK(gr::ScrubHostPaths("dir=~/x") == "dir=<path>");
+  CHECK(gr::ScrubHostPaths("lib:C:\\drivers\\a.dll") == "lib:<path>");
+  // File URLs are paths too.
+  CHECK(gr::ScrubHostPaths("see file:///data/local/tmp/a.so") == "see <path>");
+  CHECK(gr::ScrubHostPaths("FILE://localhost/etc/x") == "<path>");
   // Not paths: dates, fractions, version strings and plain names.
   CHECK(gr::ScrubHostPaths("Date: 07/26/23") == "Date: 07/26/23");
   CHECK(gr::ScrubHostPaths("Mesa 25.0.0-devel (git-5f3a2b1c)") ==
@@ -632,6 +644,10 @@ void TestScrubHostPaths() {
   CHECK(gr::ScrubHostPaths("Compiler Version: E031.45.02.16") ==
         "Compiler Version: E031.45.02.16");
   CHECK(gr::ScrubHostPaths("a / b") == "a / b");
+  // Web URLs and ratios aren't host paths.
+  CHECK(gr::ScrubHostPaths("https://docs.mesa3d.org/drivers") ==
+        "https://docs.mesa3d.org/drivers");
+  CHECK(gr::ScrubHostPaths("ratio 3:2/4") == "ratio 3:2/4");
   CHECK(gr::ScrubHostPaths("Adreno (TM) 750") == "Adreno (TM) 750");
   CHECK(gr::ScrubHostPaths("") == "");
   CHECK(gr::ScrubHostPaths("turnip27") == "turnip27");
@@ -698,8 +714,8 @@ void TestProcessWideReport(const fs::path& dir) {
   auto parsed = Parse(ReadFile(report));
   CHECK(parsed.has_value());
   if (!parsed) return;
-  CHECK(parsed->members.size() >= 2 && parsed->members[0].first == "schema_version" &&
-        parsed->members[0].second.number == std::to_string(gr::kSchemaVersion));
+  CHECK(parsed->keys.size() >= 2 && parsed->keys[0] == "schema_version" &&
+        parsed->values[0].number == std::to_string(gr::kSchemaVersion));
   CHECK(parsed->Get("failure") &&
         parsed->Get("failure")->Get("stage")->string == "swapchain" &&
         parsed->Get("failure")->Get("vk_result")->Get("value")->number == "-1000001004");

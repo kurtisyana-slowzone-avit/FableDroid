@@ -50,6 +50,15 @@ def native_tests(sdk: Path) -> list[tuple[str, list[str]]]:
                 str(sdk / "src" / "ui" / "vulkan" / "gpu_report.cpp"),
             ],
         ),
+        # The persistent VkPipelineCache file format, without Vulkan or a GPU.
+        (
+            "pipeline-cache-file",
+            [
+                sdk_include,
+                str(NATIVE / "test_pipeline_cache_file.cpp"),
+                str(sdk / "src" / "graphics" / "vulkan" / "pipeline_cache_store.cpp"),
+            ],
+        ),
         # Links the SDK's real keybinds.cpp. The extra SDK include paths are its own
         # thirdparty headers, used by its cvar and ppc/context headers. As in the
         # CMake builds, src/core holds fable2_config.h, and the SDK's logging

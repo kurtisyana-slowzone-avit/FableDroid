@@ -1168,6 +1168,68 @@ index 0000000..5e7b1b9
 +std::string ToJson();
 +
 +}  // namespace rex::ui::vulkan::gpu_report
+diff --git a/include/rex/ui/vulkan/requirements.h b/include/rex/ui/vulkan/requirements.h
+new file mode 100644
+index 0000000..46c4241
+--- /dev/null
++++ b/include/rex/ui/vulkan/requirements.h
+@@ -0,0 +1,56 @@
++// Copyright 2026 Fable II Recomp contributors.
++// Released under the BSD license; see LICENSE in the SDK root.
++//
++// Table-driven Vulkan device and host startup requirements check (T-024).
++//
++// This header intentionally avoids Vulkan SDK headers so the requirement table
++// can be tested standalone without a GPU or Vulkan headers.
++
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace rex::ui::vulkan::requirements {
++
++constexpr uint32_t MakeApiVersion(uint32_t major, uint32_t minor, uint32_t patch = 0) {
++  return (major << 22) | (minor << 12) | patch;
++}
++
++struct Capabilities {
++  uint32_t api_version = 0;
++  // Minimum Vulkan API version enforced (0 = no floor; Android enforces 1.1).
++  uint32_t min_api_version = 0;
++
++  bool with_gpu_emulation = true;
++  bool with_swapchain = true;
++
++  // Core Vulkan 1.0 features evaluated against hard requirements.
++  bool independent_blend = false;
++  bool fragment_stores_and_atomics = false;
++  bool vertex_pipeline_stores_and_atomics = false;
++  bool geometry_shader = false;
++  bool require_geometry_shader = false;
++  bool fill_mode_non_solid = false;
++  bool require_fill_mode_non_solid = false;
++
++  // Required extensions & queues.
++  bool ext_khr_swapchain = false;
++  bool has_graphics_compute_queue = false;
++  bool has_present_queue = false;
++
++  // Host OS page size guard (T-055 finding 1: until T-065 lands, Android 16 KB
++  // kernels misalign the 0xE0000000 guest physical heap by 4 KB).
++  uint64_t host_page_size = 4096;
++  bool enforce_4kb_host_pages = false;
++};
++
++// Evaluates every applicable rule in the static requirements table and returns
++// a human-readable description for each missing requirement (empty = supported).
++std::vector<std::string> CheckRequirements(const Capabilities& caps);
++
++// Formats a non-empty list of missing requirements into a single summary string.
++std::string FormatMissingRequirements(const std::vector<std::string>& missing);
++
++}  // namespace rex::ui::vulkan::requirements
 diff --git a/include/rex/ui/windowed_app.h b/include/rex/ui/windowed_app.h
 index 50638d6..5e3e6f5 100644
 --- a/include/rex/ui/windowed_app.h
@@ -6709,18 +6771,20 @@ index 76cc877..9308f35 100644
      uint32_t state = page_table_[page_number].state;
      if ((allocation_type == memory::kMemoryAllocationReserve) && state) {
 diff --git a/src/ui/CMakeLists.txt b/src/ui/CMakeLists.txt
-index 5bd3dc5..61674a7 100644
+index 5bd3dc5..36332e9 100644
 --- a/src/ui/CMakeLists.txt
 +++ b/src/ui/CMakeLists.txt
-@@ -33,6 +33,7 @@ set(REXUI_OVERLAY_SOURCES
+@@ -33,7 +33,9 @@ set(REXUI_OVERLAY_SOURCES
  
  # Vulkan UI backend
  set(REXUI_VULKAN_SOURCES
 +    vulkan/gpu_report.cpp
      vulkan/linked_type_descriptor_set_allocator.cpp
++    vulkan/requirements.cpp
      vulkan/vulkan_moltenvk.cpp
      vulkan/single_layout_descriptor_set_pool.cpp
-@@ -72,6 +73,10 @@ elseif(APPLE)
+     vulkan/spirv_tools_context.cpp
+@@ -72,6 +74,10 @@ elseif(APPLE)
      set(REXUI_PLATFORM_SOURCES
          surface_mac.cpp
      )
@@ -6731,7 +6795,7 @@ index 5bd3dc5..61674a7 100644
  else()
      set(REXUI_PLATFORM_SOURCES
          surface_gnulinux.cpp
-@@ -146,7 +151,13 @@ if(REXGLUE_USE_VULKAN)
+@@ -146,7 +152,13 @@ if(REXGLUE_USE_VULKAN)
  endif()
  
  # Platform-specific dependencies
@@ -7624,23 +7688,166 @@ index 0000000..a7ea384
 +#undef REX_GPU_REPORT_WITH_LOCK
 +
 +}  // namespace rex::ui::vulkan::gpu_report
+diff --git a/src/ui/vulkan/requirements.cpp b/src/ui/vulkan/requirements.cpp
+new file mode 100644
+index 0000000..75fd060
+--- /dev/null
++++ b/src/ui/vulkan/requirements.cpp
+@@ -0,0 +1,132 @@
++// Copyright 2026 Fable II Recomp contributors.
++// Released under the BSD license; see LICENSE in the SDK root.
++
++#include <rex/ui/vulkan/requirements.h>
++
++#include <cstddef>
++
++namespace rex::ui::vulkan::requirements {
++
++namespace {
++
++std::string FormatApiVersion(uint32_t version) {
++  return std::to_string((version >> 22) & 0x7Fu) + '.' +
++         std::to_string((version >> 12) & 0x3FFu) + '.' + std::to_string(version & 0xFFFu);
++}
++
++struct RequirementRule {
++  const char* id;
++  bool (*is_applicable)(const Capabilities&);
++  bool (*is_satisfied)(const Capabilities&);
++  std::string (*describe_missing)(const Capabilities&);
++};
++
++constexpr RequirementRule kRequirementRules[] = {
++    {
++        "vulkan_api_version",
++        [](const Capabilities& c) { return c.min_api_version != 0; },
++        [](const Capabilities& c) { return c.api_version >= c.min_api_version; },
++        [](const Capabilities& c) {
++          return "Vulkan API version " + FormatApiVersion(c.api_version) + " is below minimum " +
++                 FormatApiVersion(c.min_api_version);
++        },
++    },
++    {
++        "host_page_size_4kb",
++        [](const Capabilities& c) { return c.enforce_4kb_host_pages; },
++        [](const Capabilities& c) { return c.host_page_size > 0 && c.host_page_size <= 4096; },
++        [](const Capabilities& c) {
++          return "host memory page size " + std::to_string(c.host_page_size) +
++                 " bytes exceeds 4096 bytes (16 KB Android kernels are not yet supported; see "
++                 "docs/investigations/16kb-pages.md)";
++        },
++    },
++    {
++        "independentBlend",
++        [](const Capabilities& c) { return c.with_gpu_emulation; },
++        [](const Capabilities& c) { return c.independent_blend; },
++        [](const Capabilities&) { return std::string("independentBlend feature isn't supported"); },
++    },
++    {
++        "fragmentStoresAndAtomics",
++        [](const Capabilities& c) { return c.with_gpu_emulation; },
++        [](const Capabilities& c) { return c.fragment_stores_and_atomics; },
++        [](const Capabilities&) {
++          return std::string("fragmentStoresAndAtomics feature isn't supported");
++        },
++    },
++    {
++        "vertexPipelineStoresAndAtomics",
++        [](const Capabilities& c) { return c.with_gpu_emulation; },
++        [](const Capabilities& c) { return c.vertex_pipeline_stores_and_atomics; },
++        [](const Capabilities&) {
++          return std::string("vertexPipelineStoresAndAtomics feature isn't supported");
++        },
++    },
++    {
++        "geometryShader",
++        [](const Capabilities& c) { return c.with_gpu_emulation && c.require_geometry_shader; },
++        [](const Capabilities& c) { return c.geometry_shader; },
++        [](const Capabilities&) {
++          return std::string(
++              "geometryShader feature isn't supported (and vulkan_require_geometry_shader=true)");
++        },
++    },
++    {
++        "fillModeNonSolid",
++        [](const Capabilities& c) {
++          return c.with_gpu_emulation && c.require_fill_mode_non_solid;
++        },
++        [](const Capabilities& c) { return c.fill_mode_non_solid; },
++        [](const Capabilities&) {
++          return std::string(
++              "fillModeNonSolid feature isn't supported (and "
++              "vulkan_require_fill_mode_non_solid=true)");
++        },
++    },
++    {
++        "VK_KHR_swapchain",
++        [](const Capabilities& c) { return c.with_swapchain; },
++        [](const Capabilities& c) { return c.ext_khr_swapchain; },
++        [](const Capabilities&) { return std::string("VK_KHR_swapchain extension isn't supported"); },
++    },
++    {
++        "graphics_and_compute_queue_family",
++        [](const Capabilities&) { return true; },
++        [](const Capabilities& c) { return c.has_graphics_compute_queue; },
++        [](const Capabilities&) { return std::string("no graphics and compute queue family"); },
++    },
++    {
++        "present_queue_family",
++        [](const Capabilities& c) { return c.with_swapchain; },
++        [](const Capabilities& c) { return c.has_present_queue; },
++        [](const Capabilities&) {
++          return std::string("no queue family that supports presentation");
++        },
++    },
++};
++
++}  // namespace
++
++std::vector<std::string> CheckRequirements(const Capabilities& caps) {
++  std::vector<std::string> missing;
++  for (const RequirementRule& rule : kRequirementRules) {
++    if (rule.is_applicable(caps) && !rule.is_satisfied(caps)) {
++      missing.push_back(rule.describe_missing(caps));
++    }
++  }
++  return missing;
++}
++
++std::string FormatMissingRequirements(const std::vector<std::string>& missing) {
++  std::string out;
++  for (size_t i = 0; i < missing.size(); ++i) {
++    if (i > 0) {
++      out += "; ";
++    }
++    out += missing[i];
++  }
++  return out;
++}
++
++}  // namespace rex::ui::vulkan::requirements
 diff --git a/src/ui/vulkan/vulkan_device.cpp b/src/ui/vulkan/vulkan_device.cpp
-index 8197bb4..50f5701 100644
+index 8197bb4..69db868 100644
 --- a/src/ui/vulkan/vulkan_device.cpp
 +++ b/src/ui/vulkan/vulkan_device.cpp
-@@ -21,7 +21,11 @@
+@@ -21,7 +21,16 @@
  #include <rex/platform.h>
  #include <rex/string.h>
  #include <rex/ui/vulkan/device.h>
 +#include <rex/ui/vulkan/gpu_report.h>
++#include <rex/ui/vulkan/requirements.h>
  
++#if REX_PLATFORM_ANDROID
++#include <unistd.h>
++#endif
++
 +REXCVAR_DEFINE_BOOL(vulkan_robust_buffer_access, true, "UI/Vulkan",
 +                    "Enable robustBufferAccess (bounds-checked buffer loads; slow on some "
 +                    "mobile GPUs)");
  REXCVAR_DEFINE_BOOL(vulkan_require_fragment_stores_and_atomics, true, "UI/Vulkan",
                      "Deprecated and ignored for parity; fragmentStoresAndAtomics is always "
                      "required for Vulkan GPU emulation")
-@@ -45,6 +49,80 @@ namespace rex {
+@@ -45,6 +54,80 @@ namespace rex {
  namespace ui {
  namespace vulkan {
  
@@ -7721,7 +7928,7 @@ index 8197bb4..50f5701 100644
  template <typename Structure, VkStructureType StructureType>
  struct VulkanFeatures {
    Structure supported = {StructureType};
-@@ -92,6 +170,35 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -92,51 +175,33 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
    VkPhysicalDeviceFeatures supported_features = {};
    ifn.vkGetPhysicalDeviceFeatures(physical_device, &supported_features);
  
@@ -7745,63 +7952,61 @@ index 8197bb4..50f5701 100644
 +  XE_UI_VULKAN_LIMIT_LIST(XE_UI_VULKAN_RECORD_LIMIT, XE_UI_VULKAN_RECORD_ENUM_LIMIT)
 +#undef XE_UI_VULKAN_RECORD_LIMIT
 +#undef XE_UI_VULKAN_RECORD_ENUM_LIMIT
-+  if (with_gpu_emulation) {
+   if (with_gpu_emulation) {
+-    if (!supported_features.independentBlend) {
+-      // Not trivial to work around:
+-      // - Affects not only the blend equation, but also the color write mask.
+-      // - Can't reuse the blend state of the first attachment for all because
+-      //   some attachments may have a format that doesn't support blending.
+-      // - Not possible to split the draw into per-attachment draws because of
+-      //   depth / stencil.
+-      // Not supported only on the proprietary driver for the Qualcomm
+-      // Adreno 4xx, where the driver is largely experimental and doesn't expose
+-      // a lot of the functionality available in the hardware.
+-      REXLOG_WARN(
+-          "Vulkan device '{}' doesn't support the independentBlend feature "
+-          "required for GPU emulation",
+-          properties.deviceName);
+-      return nullptr;
+-    }
+-    if (!supported_features.fragmentStoresAndAtomics) {
+-      REXLOG_WARN(
+-          "Vulkan device '{}' doesn't support fragmentStoresAndAtomics, which "
+-          "is required for Vulkan GPU emulation parity",
+-          properties.deviceName);
+-      return nullptr;
+-    }
+-    if (!supported_features.vertexPipelineStoresAndAtomics) {
+-      REXLOG_WARN(
+-          "Vulkan device '{}' doesn't support vertexPipelineStoresAndAtomics, which "
+-          "is required for Vulkan GPU emulation parity",
+-          properties.deviceName);
+-      return nullptr;
+-    }
+-    if (REXCVAR_GET(vulkan_require_geometry_shader) && !supported_features.geometryShader) {
+-      REXLOG_WARN(
+-          "Vulkan device '{}' doesn't support geometryShader, but "
+-          "vulkan_require_geometry_shader=true",
+-          properties.deviceName);
+-      return nullptr;
+-    }
+-    if (REXCVAR_GET(vulkan_require_fill_mode_non_solid) && !supported_features.fillModeNonSolid) {
+-      REXLOG_WARN(
+-          "Vulkan device '{}' doesn't support fillModeNonSolid, but "
+-          "vulkan_require_fill_mode_non_solid=true",
+-          properties.deviceName);
+-      return nullptr;
+-    }
 +    // Not enabled unless the device is created. Recorded again below with the
 +    // final values.
 +#define XE_UI_VULKAN_RECORD_SUPPORTED_FEATURE(name) \
 +  XE_UI_VULKAN_RECORD_FEATURE(name, supported_features.name != VK_FALSE, false)
 +    XE_UI_VULKAN_FEATURE_LIST(XE_UI_VULKAN_RECORD_SUPPORTED_FEATURE)
 +#undef XE_UI_VULKAN_RECORD_SUPPORTED_FEATURE
-+  }
-+
-   if (with_gpu_emulation) {
-     if (!supported_features.independentBlend) {
-       // Not trivial to work around:
-@@ -107,6 +214,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
-           "Vulkan device '{}' doesn't support the independentBlend feature "
-           "required for GPU emulation",
-           properties.deviceName);
-+      gpu_report::ReportFailure("device", "independentBlend isn't supported");
-       return nullptr;
-     }
-     if (!supported_features.fragmentStoresAndAtomics) {
-@@ -114,6 +222,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
-           "Vulkan device '{}' doesn't support fragmentStoresAndAtomics, which "
-           "is required for Vulkan GPU emulation parity",
-           properties.deviceName);
-+      gpu_report::ReportFailure("device", "fragmentStoresAndAtomics isn't supported");
-       return nullptr;
-     }
-     if (!supported_features.vertexPipelineStoresAndAtomics) {
-@@ -121,6 +230,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
-           "Vulkan device '{}' doesn't support vertexPipelineStoresAndAtomics, which "
-           "is required for Vulkan GPU emulation parity",
-           properties.deviceName);
-+      gpu_report::ReportFailure("device", "vertexPipelineStoresAndAtomics isn't supported");
-       return nullptr;
-     }
-     if (REXCVAR_GET(vulkan_require_geometry_shader) && !supported_features.geometryShader) {
-@@ -128,6 +238,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
-           "Vulkan device '{}' doesn't support geometryShader, but "
-           "vulkan_require_geometry_shader=true",
-           properties.deviceName);
-+      gpu_report::ReportFailure("device",
-+                                "geometryShader isn't supported and vulkan_require_geometry_shader "
-+                                "is true");
-       return nullptr;
-     }
-     if (REXCVAR_GET(vulkan_require_fill_mode_non_solid) && !supported_features.fillModeNonSolid) {
-@@ -135,6 +248,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
-           "Vulkan device '{}' doesn't support fillModeNonSolid, but "
-           "vulkan_require_fill_mode_non_solid=true",
-           properties.deviceName);
-+      gpu_report::ReportFailure("device",
-+                                "fillModeNonSolid isn't supported and "
-+                                "vulkan_require_fill_mode_non_solid is true");
-       return nullptr;
-     }
    }
-@@ -256,18 +372,23 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+ 
+   // Enable needed extensions.
+@@ -256,18 +321,23 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
      if (get_supported_extension_count_result != VK_SUCCESS &&
          get_supported_extension_count_result != VK_INCOMPLETE) {
        REXLOG_WARN("Failed to get the Vulkan device '{}' extension count", properties.deviceName);
@@ -7828,38 +8033,78 @@ index 8197bb4..50f5701 100644
          const auto requested_extension_it =
              requested_extensions.find(supported_extension.extensionName);
          if (requested_extension_it == requested_extensions.cend()) {
-@@ -282,8 +403,14 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -282,9 +352,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
      }
    }
  
+-  if (with_swapchain && !device->extensions_.ext_KHR_swapchain) {
+-    REXLOG_WARN("Vulkan device '{}' doesn't support swapchains", properties.deviceName);
+-    return nullptr;
 +  gpu_report::SetEmptyArray("vulkan.device.extensions.enabled");
 +  for (const char* enabled_extension : enabled_extensions) {
 +    gpu_report::AppendToArray("vulkan.device.extensions.enabled", enabled_extension);
-+  }
+   }
+ 
+   VkDeviceCreateInfo device_create_info = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+@@ -430,21 +500,42 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+     }
+   }
+ 
+-  if (first_queue_family_graphics_compute == UINT32_MAX) {
+-    // Not valid according to the Vulkan specification, but for safety.
+-    REXLOG_WARN(
+-        "Vulkan device '{}' doesn't provide a graphics and compute queue "
+-        "family",
+-        properties.deviceName);
+-    return nullptr;
+-  }
+-
+-  if (with_swapchain && !has_presentation_queue_family) {
+-    REXLOG_WARN(
+-        "Vulkan device '{}' doesn't provide a queue family that supports "
+-        "presentation",
+-        properties.deviceName);
+-    return nullptr;
++  {
++    requirements::Capabilities req_caps;
++    req_caps.api_version = properties.apiVersion;
++#if REX_PLATFORM_ANDROID
++    req_caps.min_api_version = requirements::MakeApiVersion(1, 1, 0);
++    const long page_size = sysconf(_SC_PAGESIZE);
++    req_caps.host_page_size = page_size > 0 ? uint64_t(page_size) : 0;
++    req_caps.enforce_4kb_host_pages = with_gpu_emulation;
++#endif
++    req_caps.with_gpu_emulation = with_gpu_emulation;
++    req_caps.with_swapchain = with_swapchain;
++    req_caps.independent_blend = supported_features.independentBlend != VK_FALSE;
++    req_caps.fragment_stores_and_atomics = supported_features.fragmentStoresAndAtomics != VK_FALSE;
++    req_caps.vertex_pipeline_stores_and_atomics =
++        supported_features.vertexPipelineStoresAndAtomics != VK_FALSE;
++    req_caps.geometry_shader = supported_features.geometryShader != VK_FALSE;
++    req_caps.require_geometry_shader = REXCVAR_GET(vulkan_require_geometry_shader);
++    req_caps.fill_mode_non_solid = supported_features.fillModeNonSolid != VK_FALSE;
++    req_caps.require_fill_mode_non_solid = REXCVAR_GET(vulkan_require_fill_mode_non_solid);
++    req_caps.ext_khr_swapchain = device->extensions_.ext_KHR_swapchain;
++    req_caps.has_graphics_compute_queue = first_queue_family_graphics_compute != UINT32_MAX;
++    req_caps.has_present_queue = has_presentation_queue_family;
 +
-   if (with_swapchain && !device->extensions_.ext_KHR_swapchain) {
-     REXLOG_WARN("Vulkan device '{}' doesn't support swapchains", properties.deviceName);
-+    gpu_report::ReportFailure("device", "VK_KHR_swapchain isn't supported");
-     return nullptr;
++    const std::vector<std::string> missing = requirements::CheckRequirements(req_caps);
++    if (!missing.empty()) {
++      for (const std::string& item : missing) {
++        REXLOG_WARN("Vulkan device '{}' missing requirement: {}", properties.deviceName, item);
++      }
++      gpu_report::SetFailure("device", requirements::FormatMissingRequirements(missing));
++      gpu_report::SetEmptyArray("failure.missing_requirements");
++      for (const std::string& item : missing) {
++        gpu_report::AppendToArray("failure.missing_requirements", item);
++      }
++      gpu_report::Flush();
++      return nullptr;
++    }
    }
  
-@@ -436,6 +563,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
-         "Vulkan device '{}' doesn't provide a graphics and compute queue "
-         "family",
-         properties.deviceName);
-+    gpu_report::ReportFailure("device", "no graphics and compute queue family");
-     return nullptr;
-   }
- 
-@@ -444,6 +572,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
-         "Vulkan device '{}' doesn't provide a queue family that supports "
-         "presentation",
-         properties.deviceName);
-+    gpu_report::ReportFailure("device", "no queue family that supports presentation");
-     return nullptr;
-   }
- 
-@@ -522,6 +651,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+   // Get the queues to create.
+@@ -522,6 +613,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
    device->properties_.deviceID = properties.deviceID;
    rex::string::copy_truncating(device->properties_.deviceName, properties.deviceName,
                                 sizeof(device->properties_.deviceName));
@@ -7868,7 +8113,7 @@ index 8197bb4..50f5701 100644
  
    REXLOG_INFO(
        "Vulkan device '{}': API {}.{}.{}, vendor 0x{:04X}, device 0x{:04X}, "
-@@ -549,32 +680,45 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -549,32 +642,45 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
    VkPhysicalDeviceFeatures enabled_features = {};
    device_create_info.pEnabledFeatures = &enabled_features;
  
@@ -7932,7 +8177,7 @@ index 8197bb4..50f5701 100644
    REXLOG_INFO("* " #name);
  
    if (ext_1_2_KHR_driver_properties) {
-@@ -588,61 +732,37 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -588,61 +694,37 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
                  properties_1_2_KHR_driver_properties.conformanceVersion.minor,
                  properties_1_2_KHR_driver_properties.conformanceVersion.subminor,
                  properties_1_2_KHR_driver_properties.conformanceVersion.patch);
@@ -8021,7 +8266,7 @@ index 8197bb4..50f5701 100644
    }
  
    if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
-@@ -747,6 +867,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -747,6 +829,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
          "Failed to create a Vulkan logical device from the physical device "
          "'{}': {}",
          properties.deviceName, vk::to_string(vk::Result(device_create_result)));
@@ -8029,7 +8274,7 @@ index 8197bb4..50f5701 100644
      return nullptr;
    }
  
-@@ -809,6 +930,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -809,6 +892,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
    if (!functions_loaded) {
      REXLOG_ERROR("Failed to get all Vulkan device function pointers for '{}'",
                   properties.deviceName);
@@ -8037,7 +8282,7 @@ index 8197bb4..50f5701 100644
      return nullptr;
    }
  
-@@ -829,6 +951,17 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -829,6 +913,17 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
  
    VkPhysicalDeviceMemoryProperties memory_properties;
    ifn.vkGetPhysicalDeviceMemoryProperties(physical_device, &memory_properties);
@@ -8055,7 +8300,7 @@ index 8197bb4..50f5701 100644
    for (uint32_t memory_type_index = 0; memory_type_index < memory_properties.memoryTypeCount;
         ++memory_type_index) {
      const uint32_t memory_type_bit = uint32_t(1) << memory_type_index;
-@@ -864,6 +997,10 @@ VulkanDevice::VulkanDevice(const VulkanInstance* const vulkan_instance,
+@@ -864,6 +959,10 @@ VulkanDevice::VulkanDevice(const VulkanInstance* const vulkan_instance,
    assert_not_null(physical_device);
  }
  

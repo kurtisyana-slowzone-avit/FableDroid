@@ -59,6 +59,15 @@ def native_tests(sdk: Path) -> list[tuple[str, list[str]]]:
                 str(sdk / "src" / "graphics" / "vulkan" / "pipeline_cache_store.cpp"),
             ],
         ),
+        # Table-driven Vulkan startup requirements check, without Vulkan or a GPU.
+        (
+            "vulkan-requirements",
+            [
+                sdk_include,
+                str(NATIVE / "test_vulkan_requirements.cpp"),
+                str(sdk / "src" / "ui" / "vulkan" / "requirements.cpp"),
+            ],
+        ),
         # Links the SDK's real keybinds.cpp. The extra SDK include paths are its own
         # thirdparty headers, used by its cvar and ppc/context headers. As in the
         # CMake builds, src/core holds fable2_config.h, and the SDK's logging

@@ -1117,7 +1117,7 @@ Upstream issue #1 (Adreno 830, Turnip Gen8 V38 `_Patched`) reported texture tili
 ~~~
 
 ### T-024 · Vulkan requirements list and a clear start-up failure
-- status: todo
+- status: done
 - priority: P1
 - depends_on: T-011
 - size: M

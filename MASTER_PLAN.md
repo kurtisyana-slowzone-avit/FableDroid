@@ -253,7 +253,7 @@ FableDroid has no CI and no `.github/` directory. Three offline checks already e
 ~~~
 
 ### T-063 · Gate the always-on alloc-watch thread and audit guest prologue overhead
-- status: todo
+- status: done
 - priority: P1
 - depends_on: T-001
 - size: S
@@ -642,7 +642,7 @@ When FableDroid fails on a new GPU the player sees a white screen and the develo
 ~~~
 
 ### T-012 · Show the GPU report, native crash exit info and start-up failures in the launcher
-- status: todo
+- status: done
 - priority: P1
 - depends_on: T-011
 - size: M

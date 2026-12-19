@@ -25,6 +25,13 @@ public final class DriverActivity extends Activity {
         if (selected.startsWith("download-")) try { label=DriverStore.validate(new File(getFilesDir(),"gpu_drivers/"+selected)); }
             catch(Exception e) { label="Unavailable driver — choose another below"; }
         status=Ui.text(this,"Selected: "+label,14,Ui.GOLD,false); content.addView(status);
+        File extRoot = getExternalFilesDir(null);
+        GpuReport report = extRoot != null ? readGpuReport(new File(extRoot, GpuReport.FILE_NAME)) : null;
+        LinearLayout reportCard = Ui.card(this);
+        reportCard.addView(Ui.title(this, "Last Vulkan report"));
+        reportCard.addView(Ui.text(this, GpuReport.formatDriverSummary(report), 13,
+            report != null && report.hasFailure() ? Ui.WARN : Ui.MUTED, false));
+        content.addView(reportCard, Ui.fill(this, 10));
         content.addView(Ui.title(this,"Recommended for " + DriverPolicy.family(renderer)));
         content.addView(Ui.text(this,DriverPolicy.recommendation(renderer),14,Ui.MUTED,false));
         content.addView(Ui.text(this,"Recommendations are based on GPU family and available testing, not a benchmark of your device.",12,Ui.MUTED,false));
@@ -86,6 +93,15 @@ public final class DriverActivity extends Activity {
         if(worker!=null && worker.isAlive())return;
         status.setText(message);
         worker=new Thread(()->{try { job.run(); } catch(Exception e) {runOnUiThread(()->{if(!isFinishing() && !isDestroyed())status.setText("Could not install/check driver: "+e.getMessage()+". Current driver kept.");});}},"DriverDownload"); worker.start();
+    }
+    private static GpuReport readGpuReport(File file) {
+        if (!file.isFile() || file.length() > 2L * 1024 * 1024) return null;
+        try {
+            byte[] bytes = java.nio.file.Files.readAllBytes(file.toPath());
+            return GpuReport.parse(new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            return GpuReport.parse("{");
+        }
     }
     @Override protected void onDestroy(){if(worker!=null)worker.interrupt();super.onDestroy();}
 }

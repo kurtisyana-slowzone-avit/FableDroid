@@ -1,6 +1,8 @@
 package org.fable2.recomp;
 
 import android.app.Activity;
+import android.app.ActivityManager;
+import android.app.ApplicationExitInfo;
 import android.content.Intent;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -20,9 +22,10 @@ import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
 public final class LauncherActivity extends Activity {
-    private static final int PICK_ISO = 1, PICK_ZIP = 2, EXPORT_SAVES = 3;
+    private static final int PICK_ISO = 1, PICK_ZIP = 2, EXPORT_SAVES = 3, EXPORT_DIAGNOSTICS = 4;
+    private static final String PREF_LAST_LAUNCH_TS = "last_launch_ts";
     private Settings settings;
-    private TextView status, version;
+    private TextView status, version, diagnosticWarning;
     private Button playButton, isoButton, zipButton, cancelButton;
     private ProgressBar progress;
     private LinearLayout settingsColumn, welcome, overridesBox;
@@ -79,12 +82,16 @@ public final class LauncherActivity extends Activity {
         status = Ui.text(this, "", 15, Ui.IVORY, false);
         version = Ui.text(this, "", 13, Ui.MUTED, false);
         version.setPadding(0, Ui.dp(this, 4), 0, 0);
+        diagnosticWarning = Ui.text(this, "", 13, Ui.WARN, false);
+        diagnosticWarning.setPadding(0, Ui.dp(this, 6), 0, 0);
+        diagnosticWarning.setVisibility(View.GONE);
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setProgressTintList(android.content.res.ColorStateList.valueOf(Ui.GOLD));
         progress.setMax(1000);
         progress.setVisibility(View.GONE);
         statusCard.addView(status);
         statusCard.addView(version);
+        statusCard.addView(diagnosticWarning);
         statusCard.addView(progress, Ui.fill(this, 10));
         left.addView(statusCard, Ui.fill(this, 14));
 
@@ -239,7 +246,19 @@ public final class LauncherActivity extends Activity {
             intent.putExtra(Intent.EXTRA_TITLE, "fable2-saves.zip");
             startActivityForResult(intent, EXPORT_SAVES);
         });
+        Button shareDiag = Ui.secondary(this, "Share diagnostics");
+        shareDiag.setOnClickListener(v -> {
+            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("application/zip");
+            intent.putExtra(Intent.EXTRA_TITLE, "fable2-diagnostics.zip");
+            startActivityForResult(intent, EXPORT_DIAGNOSTICS);
+        });
         dataButtons.addView(export);
+        LinearLayout.LayoutParams diagGap = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        diagGap.leftMargin = Ui.dp(this, 10);
+        dataButtons.addView(shareDiag, diagGap);
         data.addView(dataButtons, Ui.fill(this, 10));
         column.addView(data, Ui.fill(this, 16));
 
@@ -271,6 +290,7 @@ public final class LauncherActivity extends Activity {
         // The driver can change in DriverActivity and testers push overrides with adb, so both update on resume.
         updateProfileLabel();
         updateOverrides();
+        updateDiagnosticsWarning();
         boolean ready = gameReady();
         playButton.setEnabled(ready);
         welcome.setVisibility(ready ? View.GONE : View.VISIBLE);
@@ -303,6 +323,8 @@ public final class LauncherActivity extends Activity {
     private void play() {
         try { settings.writeGameConfig(root()); }
         catch (IOException error) { toast("Could not save settings: " + error.getMessage()); return; }
+        getSharedPreferences(Settings.PREFS, MODE_PRIVATE).edit()
+            .putLong(PREF_LAST_LAUNCH_TS, System.currentTimeMillis()).apply();
         startActivity(new Intent(this, GameActivity.class));
     }
 
@@ -320,6 +342,7 @@ public final class LauncherActivity extends Activity {
         if (result != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
         if (request == EXPORT_SAVES) { exportSaves(uri); return; }
+        if (request == EXPORT_DIAGNOSTICS) { exportDiagnostics(uri); return; }
         if (request == PICK_ISO || request == PICK_ZIP) startImport(uri, request == PICK_ISO);
     }
 
@@ -517,6 +540,80 @@ public final class LauncherActivity extends Activity {
         StringBuilder s = new StringBuilder();
         for (byte b : digest.digest()) s.append(String.format("%02x", b));
         return s.toString();
+    }
+
+    private void updateDiagnosticsWarning() {
+        File r = root();
+        GpuReport report = r != null ? readGpuReport(new File(r, GpuReport.FILE_NAME)) : null;
+        String warning = report != null ? report.failureSummary() : null;
+        if (warning == null) {
+            long lastLaunch = getSharedPreferences(Settings.PREFS, MODE_PRIVATE).getLong(PREF_LAST_LAUNCH_TS, 0L);
+            GpuReport.ExitDiagnostic exit = readLatestAbnormalExit(lastLaunch, false);
+            if (exit != null) warning = exit.launcherSummary();
+        }
+        diagnosticWarning.setVisibility(warning == null ? View.GONE : View.VISIBLE);
+        if (warning != null) diagnosticWarning.setText(warning);
+    }
+
+    private static GpuReport readGpuReport(File file) {
+        if (!file.isFile() || file.length() > 2L * 1024 * 1024) return null;
+        try {
+            byte[] bytes = java.nio.file.Files.readAllBytes(file.toPath());
+            return GpuReport.parse(new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            return GpuReport.parse("{");
+        }
+    }
+
+    private GpuReport.ExitDiagnostic readLatestAbnormalExit(long minTimestampMs, boolean includeTrace) {
+        try {
+            ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            if (am == null) return null;
+            List<ApplicationExitInfo> exits = am.getHistoricalProcessExitReasons(getPackageName(), 0, 5);
+            if (exits == null) return null;
+            for (ApplicationExitInfo info : exits) {
+                if (minTimestampMs > 0L && info.getTimestamp() + 1000L < minTimestampMs) continue;
+                if (!GpuReport.isAbnormalExitReason(info.getReason())) continue;
+                String trace = "";
+                boolean truncated = false;
+                if (includeTrace) {
+                    try (InputStream in = info.getTraceInputStream()) {
+                        GpuReport.BoundedRead br = GpuReport.readBounded(in, GpuReport.MAX_TRACE_BYTES);
+                        trace = br.text;
+                        truncated = br.truncated;
+                    } catch (Exception ignored) {}
+                }
+                return new GpuReport.ExitDiagnostic(
+                    info.getReason(), info.getStatus(), info.getTimestamp(),
+                    info.getDescription(), trace, truncated);
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private void exportDiagnostics(Uri uri) {
+        new Thread(() -> {
+            String message;
+            try (OutputStream raw = getContentResolver().openOutputStream(uri);
+                 ZipOutputStream zip = new ZipOutputStream(new BufferedOutputStream(raw))) {
+                File base = root();
+                int[] count = { 0 };
+                for (File f : GpuReport.collectDiagnosticFiles(base)) {
+                    addToZip(zip, base, f, count);
+                }
+                GpuReport.ExitDiagnostic exit = readLatestAbnormalExit(0L, true);
+                String exitText = exit != null
+                    ? exit.formatReportFile()
+                    : "No abnormal process exits recorded.\n";
+                zip.putNextEntry(new ZipEntry(GpuReport.EXIT_INFO_FILE));
+                zip.write(exitText.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                zip.closeEntry();
+                ++count[0];
+                message = "Exported " + count[0] + " diagnostic files.";
+            } catch (Exception e) { message = "Diagnostics export failed: " + e.getMessage(); }
+            final String m = message;
+            runOnUiThread(() -> toast(m));
+        }, "DiagnosticsExport").start();
     }
 
     private void exportSaves(Uri uri) {

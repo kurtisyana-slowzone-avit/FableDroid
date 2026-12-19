@@ -2069,7 +2069,7 @@ Exercise every optional Vulkan fallback path (`vulkan_dynamic_rendering = false`
 ~~~
 
 ### T-053 · Driver quirk registry
-- status: todo
+- status: done
 - priority: P1
 - depends_on: T-011, T-024
 - size: M

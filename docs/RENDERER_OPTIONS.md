@@ -167,6 +167,8 @@ Values were read from the code at SDK commit `cc5f03d` with the Android patch. `
 | `vulkan_debug_disable_extensions` | `fable_2.toml` | `""` | `""` | `""` | `diagnostic` | yes | Downlevel simulation: hides listed comma-separated Vulkan device extensions and dependent features before capability detection, logs `DOWNLEVEL`, and records active masks in `gpu_report.json` (T-051). |
 | `vulkan_debug_max_api_version` | `fable_2.toml` | `""` | `""` | `""` | `diagnostic` | yes | Downlevel simulation: clamps the reported Vulkan device API version (e.g. `1.1`, `1.2`) before capability detection, logs `DOWNLEVEL`, and records active masks in `gpu_report.json` (T-051). |
 | `vulkan_log_bringup_diagnostics` | `fable_2.toml` | `false` | `false` | `false` | `diagnostic` | no | Logs swapchain surface formats, present modes, and chosen present mode once (`BRINGUP:` prefix); one branch when off (T-007). |
+| `vulkan_quirks_force_off` | `fable_2.toml` | `""` | `""` | `""` | `diagnostic` | yes | Comma-separated Vulkan driver quirk names to force off even when matched by driver identity; takes precedence over `vulkan_quirks_force_on` (`docs/DRIVER_QUIRKS.md`, T-053). |
+| `vulkan_quirks_force_on` | `fable_2.toml` | `""` | `""` | `""` | `diagnostic` | yes | Comma-separated Vulkan driver quirk names to force on regardless of driver identity (`docs/DRIVER_QUIRKS.md`, T-053). |
 
 ## Profiles
 

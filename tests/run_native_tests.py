@@ -77,6 +77,15 @@ def native_tests(sdk: Path) -> list[tuple[str, list[str]]]:
                 str(sdk / "src" / "ui" / "vulkan" / "capability_mask.cpp"),
             ],
         ),
+        # Vulkan driver quirk registry matching and cvar overrides, without Vulkan or a GPU.
+        (
+            "driver-quirks",
+            [
+                sdk_include,
+                str(NATIVE / "test_driver_quirks.cpp"),
+                str(sdk / "src" / "ui" / "vulkan" / "driver_quirks.cpp"),
+            ],
+        ),
         # Links the SDK's real keybinds.cpp. The extra SDK include paths are its own
         # thirdparty headers, used by its cvar and ppc/context headers. As in the
         # CMake builds, src/core holds fable2_config.h, and the SDK's logging

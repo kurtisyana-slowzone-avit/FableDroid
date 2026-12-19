@@ -164,6 +164,7 @@ Values were read from the code at SDK commit `cc5f03d` with the Android patch. `
 | `rt_transfer_log_d2c_pitch` | `fable_2.toml` | `0` | `0` | `0` | `diagnostic` | no | Not measured. |
 | `texture_diag_end` | `fable_2.toml` | `0` | `0` | `0` | `diagnostic` | no | Not measured. |
 | `texture_diag_start` | `fable_2.toml` | `0` | `0` | `0` | `diagnostic` | no | Not measured. |
+| `vulkan_log_bringup_diagnostics` | `fable_2.toml` | `false` | `false` | `false` | `diagnostic` | no | Logs swapchain surface formats, present modes, and chosen present mode once (`BRINGUP:` prefix); one branch when off (T-007). |
 
 ## Profiles
 

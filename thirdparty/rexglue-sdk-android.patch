@@ -744,34 +744,6 @@ index 221db12..66d4589 100644
  };
  
  }  // namespace rex::graphics::vulkan
-diff --git a/include/rex/graphics/vulkan/texture_cache.h b/include/rex/graphics/vulkan/texture_cache.h
-index 04856ee..1e303d7 100644
---- a/include/rex/graphics/vulkan/texture_cache.h
-+++ b/include/rex/graphics/vulkan/texture_cache.h
-@@ -120,6 +120,13 @@ class VulkanTextureCache final : public TextureCache {
-                                  uint32_t* height_unscaled_out = nullptr,
-                                  bool* swap_source_needs_rb_swap_out = nullptr);
- 
-+  // TEMPDIAG: access to the last swap source image (for readback).
-+  VkImage GetLastSwapImageForDiag() const {
-+    return last_swap_texture_for_diag_
-+               ? static_cast<VulkanTexture*>(last_swap_texture_for_diag_)->image()
-+               : VK_NULL_HANDLE;
-+  }
-+
-   bool GetScaledResolveRange(uint32_t start_unscaled, uint32_t length_unscaled,
-                              uint32_t length_scaled_alignment_log2, uint64_t& start_scaled_out,
-                              uint64_t& length_scaled_out) const;
-@@ -152,6 +159,9 @@ class VulkanTextureCache final : public TextureCache {
-   void UpdateTextureBindingsImpl(uint32_t fetch_constant_mask) override;
- 
-  private:
-+  // TEMPDIAG: last swap source texture object (for readback).
-+  Texture* last_swap_texture_for_diag_ = nullptr;
-+
-   enum LoadDescriptorSetIndex {
-     kLoadDescriptorSetIndexDestination,
-     kLoadDescriptorSetIndexSource,
 diff --git a/include/rex/graphics/vulkan/timestamp.h b/include/rex/graphics/vulkan/timestamp.h
 new file mode 100644
 index 0000000..8eff02b
@@ -5317,7 +5289,7 @@ index b49e033..1fc9e8c 100644
          auto& args = *reinterpret_cast<const ArgsVkSetBlendConstants*>(stream);
          dfn.vkCmdSetBlendConstants(command_buffer, args.blend_constants);
 diff --git a/src/graphics/vulkan/pipeline_cache.cpp b/src/graphics/vulkan/pipeline_cache.cpp
-index c453f35..6d009af 100644
+index c453f35..e296afe 100644
 --- a/src/graphics/vulkan/pipeline_cache.cpp
 +++ b/src/graphics/vulkan/pipeline_cache.cpp
 @@ -12,10 +12,13 @@
@@ -5772,52 +5744,6 @@ index c453f35..6d009af 100644
    if (create_result != VK_SUCCESS) {
      uint64_t ps_hash = creation_arguments.pixel_shader
                             ? creation_arguments.pixel_shader->shader().ucode_data_hash()
-@@ -3502,6 +3819,16 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
-         uint32_t(use_dynamic_rendering));
-     return false;
-   }
-+  // TEMPDIAG: pipeline handle -> render pass key, to correlate with validation messages.
-+  REXGPU_INFO(
-+      "TEMPDIAG: pipeline 0x{:X} key=0x{:08X} used=0x{:X} discard={} placeholder={} vs={:016X} "
-+      "ps={:016X}",
-+      uint64_t(pipeline), description.render_pass_key.key,
-+      uint32_t(description.render_pass_key.depth_and_color_used),
-+      uint32_t(description.rasterizer_discard), uint32_t(creating_placeholder),
-+      creation_arguments.vertex_shader->shader().ucode_data_hash(),
-+      creation_arguments.pixel_shader ? creation_arguments.pixel_shader->shader().ucode_data_hash()
-+                                      : 0);
-   bool was_placeholder =
-       creation_arguments.pipeline->second.is_placeholder.load(std::memory_order_acquire);
-   VkPipeline old_pipeline =
-@@ -3513,6 +3840,12 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
-   } else {
-     creation_arguments.pipeline->second.is_placeholder.store(false, std::memory_order_release);
-     if (was_placeholder && old_pipeline != VK_NULL_HANDLE) {
-+      // TEMPDIAG: hot-swap completion.
-+      uint64_t tmp_ps_hash = creation_arguments.pixel_shader
-+                                 ? creation_arguments.pixel_shader->shader().ucode_data_hash()
-+                                 : 0;
-+      REXGPU_INFO("TEMPDIAG: placeholder hot-swap complete vs={:016X} ps={:016X}",
-+                  creation_arguments.vertex_shader->shader().ucode_data_hash(), tmp_ps_hash);
-       std::lock_guard<std::mutex> lock(deferred_destroy_lock_);
-       deferred_destroy_pipelines_.emplace_back(command_processor_.GetCurrentSubmission(),
-                                                old_pipeline);
-@@ -3544,6 +3877,15 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
-     }
- 
-     bool created = EnsurePipelineCreated(creation_arguments);
-+    // TEMPDIAG: async creation outcome.
-+    uint64_t tmp_vs_hash = creation_arguments.vertex_shader
-+                               ? creation_arguments.vertex_shader->shader().ucode_data_hash()
-+                               : 0;
-+    uint64_t tmp_ps_hash = creation_arguments.pixel_shader
-+                               ? creation_arguments.pixel_shader->shader().ucode_data_hash()
-+                               : 0;
-+    REXGPU_INFO("TEMPDIAG: async creation result={} vs={:016X} ps={:016X}", created, tmp_vs_hash,
-+                tmp_ps_hash);
-     if (!created) {
-       bool has_placeholder =
-           creation_arguments.pipeline->second.is_placeholder.load(std::memory_order_acquire);
 diff --git a/src/graphics/vulkan/pipeline_cache_store.cpp b/src/graphics/vulkan/pipeline_cache_store.cpp
 new file mode 100644
 index 0000000..449a2da
@@ -6150,7 +6076,7 @@ index 0000000..449a2da
 +
 +}  // namespace rex::graphics::vulkan::pipeline_cache_store
 diff --git a/src/graphics/vulkan/render_target_cache.cpp b/src/graphics/vulkan/render_target_cache.cpp
-index 0298f06..a928fc9 100644
+index 0298f06..42557db 100644
 --- a/src/graphics/vulkan/render_target_cache.cpp
 +++ b/src/graphics/vulkan/render_target_cache.cpp
 @@ -14,7 +14,9 @@
@@ -6269,13 +6195,7 @@ index 0298f06..a928fc9 100644
      case xenos::ColorRenderTargetFormat::k_16_16:
        return color_rg16_draw_format_fallback_to_float_ ? VK_FORMAT_R16G16_SFLOAT
                                                         : VK_FORMAT_R16G16_SNORM;
-@@ -4543,9 +4600,29 @@ VkPipeline const* VulkanRenderTargetCache::GetTransferPipelines(TransferPipeline
-       }
-     }
-   }
-+  // TEMPDIAG: transfer pipeline handle -> key.
-+  REXGPU_INFO("TEMPDIAG: transfer pipeline 0x{:X} rp_key=0x{:08X} shader_key=0x{:08X}",
-+              uint64_t(pipelines[0]), key.render_pass_key.key, key.shader_key.key);
+@@ -4546,6 +4603,23 @@ VkPipeline const* VulkanRenderTargetCache::GetTransferPipelines(TransferPipeline
    return transfer_pipelines_.emplace(key, pipelines).first->second.data();
  }
  
@@ -6299,7 +6219,7 @@ index 0298f06..a928fc9 100644
  void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
      uint32_t render_target_count, RenderTarget* const* render_targets,
      const std::vector<Transfer>* render_target_transfers,
-@@ -4557,6 +4634,27 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
+@@ -4557,6 +4631,27 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
    uint64_t current_submission = command_processor_.GetCurrentSubmission();
    DeferredCommandBuffer& command_buffer = command_processor_.deferred_command_buffer();
  
@@ -6327,7 +6247,7 @@ index 0298f06..a928fc9 100644
    bool resolve_clear_needed = render_target_resolve_clear_values && resolve_clear_rectangle;
    VkClearRect resolve_clear_rect;
    if (resolve_clear_needed) {
-@@ -6025,6 +6123,20 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
+@@ -6025,6 +6120,20 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
  
    GetResolveCopyRectanglesToDump(dump_base, dump_row_length_used, dump_rows, dump_pitch,
                                   dump_rectangles_);
@@ -6645,19 +6565,6 @@ index 4e079fd..85ba268 100644
      }
      if (!successful) {
        break;
-diff --git a/src/graphics/vulkan/texture_cache.cpp b/src/graphics/vulkan/texture_cache.cpp
-index ecbd940..f8b0893 100644
---- a/src/graphics/vulkan/texture_cache.cpp
-+++ b/src/graphics/vulkan/texture_cache.cpp
-@@ -997,6 +997,8 @@ VkImageView VulkanTextureCache::RequestSwapTexture(uint32_t& width_scaled_out,
-   if (!texture) {
-     return VK_NULL_HANDLE;
-   }
-+  // TEMPDIAG: remember the swap source texture for readback.
-+  last_swap_texture_for_diag_ = texture;
-   uint32_t host_swizzle = GuestToHostSwizzle(fetch.swizzle, GetHostFormatSwizzle(key));
-   if (swap_source_needs_rb_swap_out) {
-     auto swizzle_component = [](uint32_t swizzle,
 diff --git a/src/kernel/xboxkrnl/xboxkrnl_video.cpp b/src/kernel/xboxkrnl/xboxkrnl_video.cpp
 index 0fa60cb..f52cc37 100644
 --- a/src/kernel/xboxkrnl/xboxkrnl_video.cpp
@@ -8514,7 +8421,7 @@ index 914b311..47d8730 100644
    }
  }
 diff --git a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
-index ae59ca8..a1ac2b6 100644
+index ae59ca8..40a8ba9 100644
 --- a/src/ui/vulkan/vulkan_presenter.cpp
 +++ b/src/ui/vulkan/vulkan_presenter.cpp
 @@ -10,12 +10,14 @@
@@ -8540,7 +8447,15 @@ index ae59ca8..a1ac2b6 100644
  #include <rex/ui/vulkan/presenter.h>
  #include <rex/ui/vulkan/util.h>
  
-@@ -62,6 +65,13 @@ namespace rex {
+@@ -58,10 +61,21 @@ REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_mailbox, true, "UI/Vulkan",
+ REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_fifo_relaxed, true, "UI/Vulkan",
+                     "Allow FIFO relaxed present mode");
+ 
++REXCVAR_DEFINE_BOOL(vulkan_log_bringup_diagnostics, false, "UI/Vulkan",
++                    "Log surface formats, present modes, and chosen present mode during "
++                    "swapchain creation (diagnostic; off by default)");
++
+ namespace rex {
  namespace ui {
  namespace vulkan {
  
@@ -8554,7 +8469,7 @@ index ae59ca8..a1ac2b6 100644
  #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
  namespace {
  
-@@ -792,6 +802,7 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
+@@ -792,6 +806,7 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
        REXLOG_ERROR(
            "VulkanPresenter: Tried to create a Vulkan surface for an "
            "unsupported Xenia surface type");
@@ -8562,7 +8477,7 @@ index ae59ca8..a1ac2b6 100644
        return SurfacePaintConnectResult::kFailureSurfaceUnusable;
      }
      VkResult vulkan_surface_create_result = VK_ERROR_UNKNOWN;
-@@ -863,10 +874,12 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
+@@ -863,10 +878,12 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
          REXLOG_ERROR(
              "VulkanPresenter: Tried to create a Vulkan surface for an "
              "unknown Xenia surface type");
@@ -8575,7 +8490,7 @@ index ae59ca8..a1ac2b6 100644
        return SurfacePaintConnectResult::kFailure;
      }
      bool surface_unusable;
-@@ -947,11 +960,13 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
+@@ -947,11 +964,13 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
      render_pass_create_info.dependencyCount = uint32_t(rex::countof(render_pass_dependencies));
      render_pass_create_info.pDependencies = render_pass_dependencies;
      VkRenderPass new_render_pass;
@@ -8591,7 +8506,7 @@ index ae59ca8..a1ac2b6 100644
        paint_context_.DestroySwapchainAndVulkanSurface();
        return SurfacePaintConnectResult::kFailure;
      }
-@@ -984,6 +999,7 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
+@@ -984,6 +1003,7 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
    }
    if (swapchain_images_get_result != VK_SUCCESS) {
      REXLOG_ERROR("VulkanPresenter: Failed to get swapchain images");
@@ -8599,7 +8514,7 @@ index ae59ca8..a1ac2b6 100644
      paint_context_.DestroySwapchainAndVulkanSurface();
      return SurfacePaintConnectResult::kFailure;
    }
-@@ -1019,16 +1035,20 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
+@@ -1019,16 +1039,20 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
    framebuffer_create_info.layers = 1;
    for (VkImage image : paint_context_.swapchain_images) {
      image_view_create_info.image = image;
@@ -8624,7 +8539,7 @@ index ae59ca8..a1ac2b6 100644
        dfn.vkDestroyImageView(device, image_view, nullptr);
        paint_context_.DestroySwapchainAndVulkanSurface();
        return SurfacePaintConnectResult::kFailure;
-@@ -1117,14 +1137,43 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+@@ -1117,14 +1141,43 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
    const VulkanDevice::Functions& dfn = vulkan_device->functions();
    const VkDevice device = vulkan_device->device();
  
@@ -8670,7 +8585,7 @@ index ae59ca8..a1ac2b6 100644
  
    // First, check if the surface is not zero-area because in this case, the rest
    // of the fields in theory may not be informative as the surface doesn't need
-@@ -1192,6 +1241,9 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+@@ -1192,6 +1245,9 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
      REXLOG_ERROR(
          "VulkanPresenter: The surface doesn't support identity or "
          "window-system-controlled transform");
@@ -8680,7 +8595,7 @@ index ae59ca8..a1ac2b6 100644
      return VK_NULL_HANDLE;
    }
  
-@@ -1221,6 +1273,34 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+@@ -1221,6 +1277,33 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
      // specification violation).
      surface_formats.clear();
    }
@@ -8700,14 +8615,13 @@ index ae59ca8..a1ac2b6 100644
 +      gpu_report::SetNull("vulkan.surface.formats");
 +    }
 +  }
-+  // TEMPDIAG: log the full surface format list once.
-+  {
-+    static bool tmp_fmt_logged = false;
-+    if (!tmp_fmt_logged) {
-+      tmp_fmt_logged = true;
-+      REXGPU_INFO("TEMPDIAG: surface formats ({}):", surface_formats.size());
++  if (REXCVAR_GET(vulkan_log_bringup_diagnostics)) {
++    static bool bringup_fmt_logged = false;
++    if (!bringup_fmt_logged) {
++      bringup_fmt_logged = true;
++      REXGPU_INFO("BRINGUP: surface formats ({}):", surface_formats.size());
 +      for (const auto& f : surface_formats) {
-+        REXGPU_INFO("TEMPDIAG:   format={} colorSpace={}", uint32_t(f.format),
++        REXGPU_INFO("BRINGUP:   format={} colorSpace={}", uint32_t(f.format),
 +                    uint32_t(f.colorSpace));
 +      }
 +    }
@@ -8715,7 +8629,7 @@ index ae59ca8..a1ac2b6 100644
  #if REX_PLATFORM_ANDROID
    // Android uses R8G8B8A8.
    static const VkFormat kFormat8888Primary = VK_FORMAT_R8G8B8A8_UNORM;
-@@ -1315,6 +1395,31 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+@@ -1315,6 +1398,30 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
      // Assuming FIFO only (required everywhere) in case of an error.
      present_modes.clear();
    }
@@ -8733,21 +8647,20 @@ index ae59ca8..a1ac2b6 100644
 +    }
 +  }
 +
-+  // TEMPDIAG: log the full present mode list once.
-+  {
-+    static bool tmp_mode_logged = false;
-+    if (!tmp_mode_logged) {
-+      tmp_mode_logged = true;
-+      REXGPU_INFO("TEMPDIAG: present modes ({}):", present_modes.size());
++  if (REXCVAR_GET(vulkan_log_bringup_diagnostics)) {
++    static bool bringup_mode_logged = false;
++    if (!bringup_mode_logged) {
++      bringup_mode_logged = true;
++      REXGPU_INFO("BRINGUP: present modes ({}):", present_modes.size());
 +      for (const auto& m : present_modes) {
-+        REXGPU_INFO("TEMPDIAG:   presentMode={}", uint32_t(m));
++        REXGPU_INFO("BRINGUP:   presentMode={}", uint32_t(m));
 +      }
 +    }
 +  }
  
    // Create the swapchain.
    VkSwapchainCreateInfoKHR swapchain_create_info;
-@@ -1371,6 +1476,7 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+@@ -1371,6 +1478,7 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
        REXLOG_ERROR(
            "VulkanPresenter: The surface doesn't support any composite alpha "
            "mode");
@@ -8755,18 +8668,17 @@ index ae59ca8..a1ac2b6 100644
        return VK_NULL_HANDLE;
      }
      swapchain_create_info.compositeAlpha =
-@@ -1381,6 +1487,10 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
-   // interfering with GPU command processing, and also to allow tearing so
-   // variable refresh rate may be used where it's available.
-   // Note: If the priorities here are changes, update the cvar descriptions.
-+  REXGPU_INFO("TEMPDIAG: cvars immediate={} mailbox={} fifo_relaxed={}",
-+              REXCVAR_GET(vulkan_allow_present_mode_immediate) ? 1 : 0,
-+              REXCVAR_GET(vulkan_allow_present_mode_mailbox) ? 1 : 0,
-+              REXCVAR_GET(vulkan_allow_present_mode_fifo_relaxed) ? 1 : 0);
-   if (REXCVAR_GET(vulkan_allow_present_mode_immediate) &&
-       std::find(present_modes.cbegin(), present_modes.cend(), VK_PRESENT_MODE_IMMEDIATE_KHR) !=
-           present_modes.cend()) {
-@@ -1406,10 +1516,33 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+@@ -1403,13 +1511,43 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+     // Highest latency (but always guaranteed to be available).
+     swapchain_create_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+   }
++  if (REXCVAR_GET(vulkan_log_bringup_diagnostics)) {
++    REXGPU_INFO("BRINGUP: present mode={} (allow immediate={} mailbox={} fifo_relaxed={})",
++                uint32_t(swapchain_create_info.presentMode),
++                REXCVAR_GET(vulkan_allow_present_mode_immediate) ? 1 : 0,
++                REXCVAR_GET(vulkan_allow_present_mode_mailbox) ? 1 : 0,
++                REXCVAR_GET(vulkan_allow_present_mode_fifo_relaxed) ? 1 : 0);
++  }
    swapchain_create_info.clipped = VK_TRUE;
    swapchain_create_info.oldSwapchain = old_swapchain;
    VkSwapchainKHR swapchain;
@@ -8801,85 +8713,7 @@ index ae59ca8..a1ac2b6 100644
    REXLOG_INFO(
        "VulkanPresenter: Created {}x{} swapchain with format {}, color space "
        "{}, presentation mode {}",
-@@ -1660,6 +1793,24 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
-     uint32_t guest_output_mailbox_index;
-     std::unique_lock<std::mutex> guest_output_consumer_lock(ConsumeGuestOutput(
-         guest_output_mailbox_index, &guest_output_properties, &guest_output_paint_config));
-+    // TEMPDIAG: log the mailbox consumption state.
-+    {
-+      static uint32_t tmp_mailbox_log_count = 0;
-+      static uint32_t tmp_mailbox_last = UINT32_MAX;
-+      if (tmp_mailbox_log_count < 5 || guest_output_mailbox_index != tmp_mailbox_last) {
-+        if (tmp_mailbox_log_count < 50) {
-+          REXGPU_INFO("TEMPDIAG: paint consume mailbox={} (UINT32_MAX=inactive) "
-+                      "props={}x{} aspect={}x{}",
-+                      guest_output_mailbox_index == UINT32_MAX ? 99u : guest_output_mailbox_index,
-+                      guest_output_properties.frontbuffer_width,
-+                      guest_output_properties.frontbuffer_height,
-+                      guest_output_properties.display_aspect_ratio_x,
-+                      guest_output_properties.display_aspect_ratio_y);
-+        }
-+        tmp_mailbox_last = guest_output_mailbox_index;
-+      }
-+      tmp_mailbox_log_count++;
-+    }
-     if (guest_output_mailbox_index != UINT32_MAX) {
-       assert_true(guest_output_images_[guest_output_mailbox_index].ever_successfully_refreshed);
-       guest_output_image = guest_output_images_[guest_output_mailbox_index].image;
-@@ -1677,6 +1828,27 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
-         guest_output_properties, paint_context_.swapchain_extent.width,
-         paint_context_.swapchain_extent.height, max_framebuffer_extent.width,
-         max_framebuffer_extent.height, guest_output_paint_config);
-+    // TEMPDIAG: log the paint flow decision once.
-+    {
-+      static bool tmp_paint_flow_logged = false;
-+      if (!tmp_paint_flow_logged) {
-+        tmp_paint_flow_logged = true;
-+        REXGPU_INFO(
-+            "TEMPDIAG: paint flow guest_active={} guest={}x{} is_8bpc={} swapchain={}x{} "
-+            "effect_count={} effects=[",
-+            guest_output_properties.IsActive(), guest_output_properties.frontbuffer_width,
-+            guest_output_properties.frontbuffer_height, guest_output_properties.is_8bpc,
-+            paint_context_.swapchain_extent.width, paint_context_.swapchain_extent.height,
-+            guest_output_flow.effect_count);
-+        for (size_t tmp_i = 0; tmp_i < guest_output_flow.effect_count; ++tmp_i) {
-+          REXGPU_INFO("TEMPDIAG: paint flow effect[{}] = {} out={}x{}",
-+                      tmp_i, int32_t(guest_output_flow.effects[tmp_i]),
-+                      guest_output_flow.effect_output_sizes[tmp_i].first,
-+                      guest_output_flow.effect_output_sizes[tmp_i].second);
-+        }
-+        REXGPU_INFO("TEMPDIAG: paint flow ]");
-+      }
-+    }
-     if (guest_output_flow.effect_count) {
-       // Store the main target reference to the guest output image so it's not
-       // destroyed while it's still potentially in use by main target painting
-@@ -2050,6 +2222,24 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
-           effect_rect_constants.y = -1.0f + float(effect_rect_y) * effect_y_to_ndc;
-           effect_rect_constants.width = float(effect_rect_size.first) * effect_x_to_ndc;
-           effect_rect_constants.height = float(effect_rect_size.second) * effect_y_to_ndc;
-+          // TEMPDIAG: log the paint draw constants once.
-+          if (is_final_effect) {
-+            static bool tmp_paint_consts_logged = false;
-+            if (!tmp_paint_consts_logged) {
-+              tmp_paint_consts_logged = true;
-+              BilinearConstants tmp_bc;
-+              tmp_bc.Initialize(guest_output_flow, i);
-+              REXGPU_INFO(
-+                  "TEMPDIAG: paint consts rect=[{:.3f},{:.3f},{:.3f},{:.3f}] "
-+                  "bilinear_offset=[{},{}] bilinear_inv=[{:.6f},{:.6f}] viewport={}x{} "
-+                  "guest_image={:p}",
-+                  effect_rect_constants.x, effect_rect_constants.y,
-+                  effect_rect_constants.width, effect_rect_constants.height,
-+                  tmp_bc.output_offset[0], tmp_bc.output_offset[1], tmp_bc.output_size_inv[0],
-+                  tmp_bc.output_size_inv[1], guest_output_viewport.width,
-+                  guest_output_viewport.height, (void*)guest_output_image->image());
-+            }
-+          }
-           dfn.vkCmdPushConstants(draw_command_buffer, guest_output_paint_pipeline_layout,
-                                  VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(effect_rect_constants),
-                                  &effect_rect_constants);
-@@ -2181,6 +2371,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+@@ -2181,6 +2319,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
      ExecuteUIDrawersFromUIThread(ui_draw_context);
    }
  
@@ -8887,7 +8721,7 @@ index ae59ca8..a1ac2b6 100644
    dfn.vkCmdEndRenderPass(draw_command_buffer);
  
    dfn.vkEndCommandBuffer(draw_command_buffer);
-@@ -2238,7 +2429,8 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+@@ -2238,7 +2377,8 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
        }
      }
      if (submit_result != VK_SUCCESS) {
@@ -9310,7 +9144,7 @@ index 0000000..1102f43
 +Requires.private:
 +Cflags: -I${includedir}
 diff --git a/thirdparty/libadrenotools/build_asm.sh b/thirdparty/libadrenotools/build_asm.sh
-new file mode 100755
+new file mode 100644
 index 0000000..b53d25c
 --- /dev/null
 +++ b/thirdparty/libadrenotools/build_asm.sh
@@ -13180,7 +13014,7 @@ index 0000000..2bccb05
 +    return ret;
 +}
 diff --git a/thirdparty/libadrenotools/tools/blob-patcher.py b/thirdparty/libadrenotools/tools/blob-patcher.py
-new file mode 100755
+new file mode 100644
 index 0000000..2464d7f
 --- /dev/null
 +++ b/thirdparty/libadrenotools/tools/blob-patcher.py

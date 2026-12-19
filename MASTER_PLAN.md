@@ -466,7 +466,7 @@ The renderer and runtime live in the patched SDK and build without `default.xex`
 ~~~
 
 ### T-007 · Put leftover TEMPDIAG instrumentation behind one switch
-- status: todo
+- status: done
 - priority: P1
 - depends_on: T-006
 - size: M

@@ -2004,7 +2004,7 @@ Structured community reports—especially from AYN Thor (`Adreno 740`) handheld 
 ~~~
 
 ### T-051 · Debug switches to hide Vulkan capabilities
-- status: todo
+- status: done
 - priority: P1
 - depends_on: T-024
 - size: M

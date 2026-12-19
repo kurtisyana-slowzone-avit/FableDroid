@@ -68,6 +68,15 @@ def native_tests(sdk: Path) -> list[tuple[str, list[str]]]:
                 str(sdk / "src" / "ui" / "vulkan" / "requirements.cpp"),
             ],
         ),
+        # Downlevel Vulkan capability masking, without Vulkan or a GPU.
+        (
+            "vulkan-capability-mask",
+            [
+                sdk_include,
+                str(NATIVE / "test_vulkan_capability_mask.cpp"),
+                str(sdk / "src" / "ui" / "vulkan" / "capability_mask.cpp"),
+            ],
+        ),
         # Links the SDK's real keybinds.cpp. The extra SDK include paths are its own
         # thirdparty headers, used by its cvar and ppc/context headers. As in the
         # CMake builds, src/core holds fable2_config.h, and the SDK's logging

@@ -945,6 +945,73 @@ index 0000000..48a4d88
 +
 +}  // namespace ui
 +}  // namespace rex
+diff --git a/include/rex/ui/vulkan/capability_mask.h b/include/rex/ui/vulkan/capability_mask.h
+new file mode 100644
+index 0000000..deb5c92
+--- /dev/null
++++ b/include/rex/ui/vulkan/capability_mask.h
+@@ -0,0 +1,61 @@
++// Copyright 2026 Fable II Recomp contributors.
++// Released under the BSD license; see LICENSE in the root for more details.
++//
++// Pure debug capability-masking helpers for downlevel Vulkan simulation.
++// Keeps Vulkan headers out of this header so standalone native unit tests can
++// verify clamping and extension filtering without a GPU or Vulkan SDK.
++
++#pragma once
++
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace rex::ui::vulkan::capability_mask {
++
++constexpr uint32_t MakeApiVersion(uint32_t major, uint32_t minor, uint32_t patch = 0) {
++  return (major << 22) | (minor << 12) | patch;
++}
++
++struct ParsedApiVersion {
++  uint32_t major = 0;
++  uint32_t minor = 0;
++  uint32_t patch = 0;
++  bool has_patch = false;
++};
++
++// Parses "major.minor" or "major.minor.patch" after trimming ASCII whitespace.
++// Returns std::nullopt on empty or malformed input.
++std::optional<ParsedApiVersion> ParseMaxApiVersion(std::string_view text);
++
++// Parses a comma-separated list of Vulkan extension names, trimming ASCII
++// whitespace around each entry, ignoring empty tokens, and deduplicating while
++// preserving first-seen order.
++std::vector<std::string> ParseDisabledExtensions(std::string_view csv);
++
++struct MaskResult {
++  uint32_t api_version = 0;
++  std::vector<std::string> available_extensions;
++  std::vector<std::string> requested_disabled_extensions;
++  std::vector<std::string> masked_extensions;
++  bool active = false;
++  bool api_version_clamped = false;
++  bool invalid_max_api_version = false;
++
++  bool IsExtensionDisabled(std::string_view name) const;
++};
++
++// Applies downlevel debug masks to a device's reported Vulkan API version and
++// enumerated device extension list. Never raises the API version or adds
++// extensions that were not reported by the driver.
++MaskResult ApplyCapabilityMask(uint32_t reported_api_version,
++                               const std::vector<std::string>& available_extensions,
++                               std::string_view max_api_version_cvar,
++                               std::string_view disable_extensions_cvar);
++
++// Formats a single-line human-readable summary for DOWNLEVEL log messages.
++std::string FormatMaskSummary(uint32_t reported_api_version, const MaskResult& result);
++
++}  // namespace rex::ui::vulkan::capability_mask
 diff --git a/include/rex/ui/vulkan/device.h b/include/rex/ui/vulkan/device.h
 index 947817f..9f21da1 100644
 --- a/include/rex/ui/vulkan/device.h
@@ -6771,20 +6838,21 @@ index 76cc877..9308f35 100644
      uint32_t state = page_table_[page_number].state;
      if ((allocation_type == memory::kMemoryAllocationReserve) && state) {
 diff --git a/src/ui/CMakeLists.txt b/src/ui/CMakeLists.txt
-index 5bd3dc5..36332e9 100644
+index 5bd3dc5..97491e0 100644
 --- a/src/ui/CMakeLists.txt
 +++ b/src/ui/CMakeLists.txt
-@@ -33,7 +33,9 @@ set(REXUI_OVERLAY_SOURCES
+@@ -33,7 +33,10 @@ set(REXUI_OVERLAY_SOURCES
  
  # Vulkan UI backend
  set(REXUI_VULKAN_SOURCES
++    vulkan/capability_mask.cpp
 +    vulkan/gpu_report.cpp
      vulkan/linked_type_descriptor_set_allocator.cpp
 +    vulkan/requirements.cpp
      vulkan/vulkan_moltenvk.cpp
      vulkan/single_layout_descriptor_set_pool.cpp
      vulkan/spirv_tools_context.cpp
-@@ -72,6 +74,10 @@ elseif(APPLE)
+@@ -72,6 +75,10 @@ elseif(APPLE)
      set(REXUI_PLATFORM_SOURCES
          surface_mac.cpp
      )
@@ -6795,7 +6863,7 @@ index 5bd3dc5..36332e9 100644
  else()
      set(REXUI_PLATFORM_SOURCES
          surface_gnulinux.cpp
-@@ -146,7 +152,13 @@ if(REXGLUE_USE_VULKAN)
+@@ -146,7 +153,13 @@ if(REXGLUE_USE_VULKAN)
  endif()
  
  # Platform-specific dependencies
@@ -6941,6 +7009,230 @@ index 0000000..b1257b3
 +
 +}  // namespace ui
 +}  // namespace rex
+diff --git a/src/ui/vulkan/capability_mask.cpp b/src/ui/vulkan/capability_mask.cpp
+new file mode 100644
+index 0000000..13b2783
+--- /dev/null
++++ b/src/ui/vulkan/capability_mask.cpp
+@@ -0,0 +1,218 @@
++// Copyright 2026 Fable II Recomp contributors.
++// Released under the BSD license; see LICENSE in the root for more details.
++
++#include <rex/ui/vulkan/capability_mask.h>
++
++#include <algorithm>
++#include <tuple>
++#include <unordered_set>
++
++namespace rex::ui::vulkan::capability_mask {
++
++namespace {
++
++bool IsAsciiWhitespace(char c) {
++  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
++}
++
++std::string_view TrimAscii(std::string_view s) {
++  while (!s.empty() && IsAsciiWhitespace(s.front())) {
++    s.remove_prefix(1);
++  }
++  while (!s.empty() && IsAsciiWhitespace(s.back())) {
++    s.remove_suffix(1);
++  }
++  return s;
++}
++
++std::optional<uint32_t> ParseDecimalComponent(std::string_view token, uint32_t max_value) {
++  if (token.empty() || token.size() > 6) {
++    return std::nullopt;
++  }
++  uint32_t value = 0;
++  for (char c : token) {
++    if (c < '0' || c > '9') {
++      return std::nullopt;
++    }
++    value = value * 10u + static_cast<uint32_t>(c - '0');
++    if (value > max_value) {
++      return std::nullopt;
++    }
++  }
++  return value;
++}
++
++std::string FormatVersion(uint32_t version) {
++  return std::to_string((version >> 22) & 0x7Fu) + '.' +
++         std::to_string((version >> 12) & 0x3FFu) + '.' + std::to_string(version & 0xFFFu);
++}
++
++}  // namespace
++
++std::optional<ParsedApiVersion> ParseMaxApiVersion(std::string_view text) {
++  const std::string_view trimmed = TrimAscii(text);
++  if (trimmed.empty()) {
++    return std::nullopt;
++  }
++
++  const size_t dot1 = trimmed.find('.');
++  if (dot1 == std::string_view::npos) {
++    return std::nullopt;
++  }
++  const std::string_view major_str = trimmed.substr(0, dot1);
++  const std::string_view rest = trimmed.substr(dot1 + 1);
++  const size_t dot2 = rest.find('.');
++
++  std::string_view minor_str;
++  std::string_view patch_str;
++  bool has_patch = false;
++  if (dot2 == std::string_view::npos) {
++    minor_str = rest;
++  } else {
++    minor_str = rest.substr(0, dot2);
++    patch_str = rest.substr(dot2 + 1);
++    if (patch_str.find('.') != std::string_view::npos) {
++      return std::nullopt;
++    }
++    has_patch = true;
++  }
++
++  const auto major = ParseDecimalComponent(major_str, 0x7Fu);
++  const auto minor = ParseDecimalComponent(minor_str, 0x3FFu);
++  if (!major.has_value() || !minor.has_value()) {
++    return std::nullopt;
++  }
++
++  uint32_t patch_val = 0;
++  if (has_patch) {
++    const auto patch = ParseDecimalComponent(patch_str, 0xFFFu);
++    if (!patch.has_value()) {
++      return std::nullopt;
++    }
++    patch_val = *patch;
++  }
++
++  return ParsedApiVersion{*major, *minor, patch_val, has_patch};
++}
++
++std::vector<std::string> ParseDisabledExtensions(std::string_view csv) {
++  std::vector<std::string> out;
++  std::unordered_set<std::string> seen;
++
++  size_t pos = 0;
++  while (pos <= csv.size()) {
++    const size_t comma = csv.find(',', pos);
++    const std::string_view piece =
++        comma == std::string_view::npos ? csv.substr(pos) : csv.substr(pos, comma - pos);
++    const std::string_view trimmed = TrimAscii(piece);
++    if (!trimmed.empty()) {
++      std::string name(trimmed);
++      if (seen.insert(name).second) {
++        out.push_back(std::move(name));
++      }
++    }
++    if (comma == std::string_view::npos) {
++      break;
++    }
++    pos = comma + 1;
++  }
++  return out;
++}
++
++bool MaskResult::IsExtensionDisabled(std::string_view name) const {
++  return std::find(requested_disabled_extensions.begin(), requested_disabled_extensions.end(),
++                   name) != requested_disabled_extensions.end();
++}
++
++MaskResult ApplyCapabilityMask(uint32_t reported_api_version,
++                               const std::vector<std::string>& available_extensions,
++                               std::string_view max_api_version_cvar,
++                               std::string_view disable_extensions_cvar) {
++  MaskResult result;
++  result.api_version = reported_api_version;
++
++  const std::string_view trimmed_max = TrimAscii(max_api_version_cvar);
++  if (!trimmed_max.empty()) {
++    const auto parsed = ParseMaxApiVersion(trimmed_max);
++    if (!parsed.has_value()) {
++      result.invalid_max_api_version = true;
++    } else {
++      result.active = true;
++      const uint32_t variant_bits = reported_api_version & 0xE0000000u;
++      const uint32_t rep_major = (reported_api_version >> 22) & 0x7Fu;
++      const uint32_t rep_minor = (reported_api_version >> 12) & 0x3FFu;
++      const uint32_t rep_patch = reported_api_version & 0xFFFu;
++      if (parsed->has_patch) {
++        if (std::tie(rep_major, rep_minor, rep_patch) >
++            std::tie(parsed->major, parsed->minor, parsed->patch)) {
++          result.api_version =
++              variant_bits | MakeApiVersion(parsed->major, parsed->minor, parsed->patch);
++          result.api_version_clamped = true;
++        }
++      } else {
++        if (std::tie(rep_major, rep_minor) > std::tie(parsed->major, parsed->minor)) {
++          result.api_version = variant_bits | MakeApiVersion(parsed->major, parsed->minor, 0);
++          result.api_version_clamped = true;
++        }
++      }
++    }
++  }
++
++  result.requested_disabled_extensions = ParseDisabledExtensions(disable_extensions_cvar);
++  if (!result.requested_disabled_extensions.empty()) {
++    result.active = true;
++  }
++
++  if (result.requested_disabled_extensions.empty()) {
++    result.available_extensions = available_extensions;
++    return result;
++  }
++
++  std::unordered_set<std::string_view> disabled_set;
++  disabled_set.reserve(result.requested_disabled_extensions.size());
++  for (const std::string& name : result.requested_disabled_extensions) {
++    disabled_set.insert(name);
++  }
++
++  std::unordered_set<std::string_view> masked_seen;
++  result.available_extensions.reserve(available_extensions.size());
++  for (const std::string& ext : available_extensions) {
++    if (disabled_set.find(ext) != disabled_set.end()) {
++      if (masked_seen.insert(ext).second) {
++        result.masked_extensions.push_back(ext);
++      }
++    } else {
++      result.available_extensions.push_back(ext);
++    }
++  }
++
++  return result;
++}
++
++std::string FormatMaskSummary(uint32_t reported_api_version, const MaskResult& result) {
++  std::string out;
++  if (result.api_version_clamped) {
++    out += "apiVersion clamped " + FormatVersion(reported_api_version) + " -> " +
++           FormatVersion(result.api_version);
++  }
++  if (!result.requested_disabled_extensions.empty()) {
++    if (!out.empty()) {
++      out += "; ";
++    }
++    out += "disabled extensions (" + std::to_string(result.masked_extensions.size()) + "/" +
++           std::to_string(result.requested_disabled_extensions.size()) + " present): ";
++    for (size_t i = 0; i < result.requested_disabled_extensions.size(); ++i) {
++      if (i > 0) {
++        out += ", ";
++      }
++      out += result.requested_disabled_extensions[i];
++    }
++  }
++  if (out.empty()) {
++    out = "apiVersion cap set (no clamp needed; device reports " +
++          FormatVersion(reported_api_version) + ")";
++  }
++  return out;
++}
++
++}  // namespace rex::ui::vulkan::capability_mask
 diff --git a/src/ui/vulkan/gpu_report.cpp b/src/ui/vulkan/gpu_report.cpp
 new file mode 100644
 index 0000000..a7ea384
@@ -7827,12 +8119,14 @@ index 0000000..75fd060
 +
 +}  // namespace rex::ui::vulkan::requirements
 diff --git a/src/ui/vulkan/vulkan_device.cpp b/src/ui/vulkan/vulkan_device.cpp
-index 8197bb4..69db868 100644
+index 8197bb4..9552eda 100644
 --- a/src/ui/vulkan/vulkan_device.cpp
 +++ b/src/ui/vulkan/vulkan_device.cpp
-@@ -21,7 +21,16 @@
+@@ -20,8 +20,18 @@
+ #include <rex/logging.h>
  #include <rex/platform.h>
  #include <rex/string.h>
++#include <rex/ui/vulkan/capability_mask.h>
  #include <rex/ui/vulkan/device.h>
 +#include <rex/ui/vulkan/gpu_report.h>
 +#include <rex/ui/vulkan/requirements.h>
@@ -7847,7 +8141,20 @@ index 8197bb4..69db868 100644
  REXCVAR_DEFINE_BOOL(vulkan_require_fragment_stores_and_atomics, true, "UI/Vulkan",
                      "Deprecated and ignored for parity; fragmentStoresAndAtomics is always "
                      "required for Vulkan GPU emulation")
-@@ -45,6 +54,80 @@ namespace rex {
+@@ -40,11 +50,93 @@ REXCVAR_DEFINE_BOOL(vulkan_require_fill_mode_non_solid, !REX_PLATFORM_MAC, "UI/V
+                     "Require fillModeNonSolid support for Vulkan GPU emulation (disable to "
+                     "allow fallback to solid fill for line/point polygon modes)")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_STRING(vulkan_debug_max_api_version, "", "UI/Vulkan",
++                      "Debug downlevel simulation: clamp the device Vulkan API version "
++                      "(for example \"1.1\" or \"1.2\"; empty for no limit)")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_STRING(vulkan_debug_disable_extensions, "", "UI/Vulkan",
++                      "Debug downlevel simulation: comma-separated Vulkan device extensions "
++                      "to hide before capability and feature selection")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ 
+ namespace rex {
  namespace ui {
  namespace vulkan {
  
@@ -7928,7 +8235,7 @@ index 8197bb4..69db868 100644
  template <typename Structure, VkStructureType StructureType>
  struct VulkanFeatures {
    Structure supported = {StructureType};
-@@ -92,51 +175,33 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -92,50 +184,105 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
    VkPhysicalDeviceFeatures supported_features = {};
    ifn.vkGetPhysicalDeviceFeatures(physical_device, &supported_features);
  
@@ -7967,75 +8274,169 @@ index 8197bb4..69db868 100644
 -          "Vulkan device '{}' doesn't support the independentBlend feature "
 -          "required for GPU emulation",
 -          properties.deviceName);
--      return nullptr;
--    }
--    if (!supported_features.fragmentStoresAndAtomics) {
--      REXLOG_WARN(
--          "Vulkan device '{}' doesn't support fragmentStoresAndAtomics, which "
--          "is required for Vulkan GPU emulation parity",
--          properties.deviceName);
--      return nullptr;
--    }
--    if (!supported_features.vertexPipelineStoresAndAtomics) {
--      REXLOG_WARN(
--          "Vulkan device '{}' doesn't support vertexPipelineStoresAndAtomics, which "
--          "is required for Vulkan GPU emulation parity",
--          properties.deviceName);
--      return nullptr;
--    }
--    if (REXCVAR_GET(vulkan_require_geometry_shader) && !supported_features.geometryShader) {
--      REXLOG_WARN(
--          "Vulkan device '{}' doesn't support geometryShader, but "
--          "vulkan_require_geometry_shader=true",
--          properties.deviceName);
--      return nullptr;
--    }
--    if (REXCVAR_GET(vulkan_require_fill_mode_non_solid) && !supported_features.fillModeNonSolid) {
--      REXLOG_WARN(
--          "Vulkan device '{}' doesn't support fillModeNonSolid, but "
--          "vulkan_require_fill_mode_non_solid=true",
--          properties.deviceName);
--      return nullptr;
--    }
 +    // Not enabled unless the device is created. Recorded again below with the
 +    // final values.
 +#define XE_UI_VULKAN_RECORD_SUPPORTED_FEATURE(name) \
 +  XE_UI_VULKAN_RECORD_FEATURE(name, supported_features.name != VK_FALSE, false)
 +    XE_UI_VULKAN_FEATURE_LIST(XE_UI_VULKAN_RECORD_SUPPORTED_FEATURE)
 +#undef XE_UI_VULKAN_RECORD_SUPPORTED_FEATURE
-   }
- 
-   // Enable needed extensions.
-@@ -256,18 +321,23 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
-     if (get_supported_extension_count_result != VK_SUCCESS &&
-         get_supported_extension_count_result != VK_INCOMPLETE) {
-       REXLOG_WARN("Failed to get the Vulkan device '{}' extension count", properties.deviceName);
++  }
++
++  // Enumerate supported device extensions before capability masking and feature
++  // selection so downlevel overrides can hide extensions and clamp apiVersion
++  // before any promoted or optional extension checks run.
++
++  std::vector<std::string> raw_available_extensions;
++  {
++    uint32_t supported_extension_count = 0;
++    const VkResult get_supported_extension_count_result = ifn.vkEnumerateDeviceExtensionProperties(
++        physical_device, nullptr, &supported_extension_count, nullptr);
++    if (get_supported_extension_count_result != VK_SUCCESS &&
++        get_supported_extension_count_result != VK_INCOMPLETE) {
++      REXLOG_WARN("Failed to get the Vulkan device '{}' extension count", properties.deviceName);
 +      ReportVkFailure(get_supported_extension_count_result, "vkEnumerateDeviceExtensionProperties");
        return nullptr;
      }
+-    if (!supported_features.fragmentStoresAndAtomics) {
+-      REXLOG_WARN(
+-          "Vulkan device '{}' doesn't support fragmentStoresAndAtomics, which "
+-          "is required for Vulkan GPU emulation parity",
+-          properties.deviceName);
+-      return nullptr;
 +    gpu_report::SetEmptyArray("vulkan.device.extensions.available");
-     if (supported_extension_count) {
-       std::vector<VkExtensionProperties> supported_extensions(supported_extension_count);
--      if (ifn.vkEnumerateDeviceExtensionProperties(physical_device, nullptr,
--                                                   &supported_extension_count,
--                                                   supported_extensions.data()) != VK_SUCCESS) {
++    if (supported_extension_count) {
++      std::vector<VkExtensionProperties> supported_extensions(supported_extension_count);
 +      const VkResult get_supported_extensions_result = ifn.vkEnumerateDeviceExtensionProperties(
 +          physical_device, nullptr, &supported_extension_count, supported_extensions.data());
 +      if (get_supported_extensions_result != VK_SUCCESS) {
-         REXLOG_WARN("Failed to get the Vulkan device '{}' extensions", properties.deviceName);
++        REXLOG_WARN("Failed to get the Vulkan device '{}' extensions", properties.deviceName);
 +        ReportVkFailure(get_supported_extensions_result, "vkEnumerateDeviceExtensionProperties");
-         return nullptr;
-       }
-       assert_true(supported_extension_count == supported_extensions.size());
-       for (const VkExtensionProperties& supported_extension : supported_extensions) {
-+        gpu_report::AppendToArray("vulkan.device.extensions.available",
-+                                  FixedString(supported_extension.extensionName));
-         const auto requested_extension_it =
-             requested_extensions.find(supported_extension.extensionName);
-         if (requested_extension_it == requested_extensions.cend()) {
-@@ -282,9 +352,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
++        return nullptr;
++      }
++      assert_true(supported_extension_count == supported_extensions.size());
++      raw_available_extensions.reserve(supported_extensions.size());
++      for (const VkExtensionProperties& supported_extension : supported_extensions) {
++        const std::string_view ext_name = FixedString(supported_extension.extensionName);
++        gpu_report::AppendToArray("vulkan.device.extensions.available", ext_name);
++        raw_available_extensions.emplace_back(ext_name);
++      }
+     }
+-    if (!supported_features.vertexPipelineStoresAndAtomics) {
+-      REXLOG_WARN(
+-          "Vulkan device '{}' doesn't support vertexPipelineStoresAndAtomics, which "
+-          "is required for Vulkan GPU emulation parity",
+-          properties.deviceName);
+-      return nullptr;
++  }
++
++  const std::string max_api_version_cvar = REXCVAR_GET(vulkan_debug_max_api_version);
++  const std::string disable_extensions_cvar = REXCVAR_GET(vulkan_debug_disable_extensions);
++  const uint32_t pre_mask_api_version = properties.apiVersion;
++  const capability_mask::MaskResult cap_mask = capability_mask::ApplyCapabilityMask(
++      pre_mask_api_version, raw_available_extensions, max_api_version_cvar,
++      disable_extensions_cvar);
++  properties.apiVersion = cap_mask.api_version;
++  if (cap_mask.api_version_clamped) {
++    gpu_report::SetString("vulkan.device.api_version",
++                          gpu_report::FormatVulkanVersion(properties.apiVersion));
++  }
++  if (cap_mask.invalid_max_api_version) {
++    REXLOG_WARN(
++        "DOWNLEVEL: ignoring invalid vulkan_debug_max_api_version='{}' "
++        "(expected major.minor or major.minor.patch)",
++        max_api_version_cvar);
++  }
++  if (cap_mask.active) {
++    REXLOG_WARN("DOWNLEVEL: Vulkan capability mask active for '{}': {}", properties.deviceName,
++                capability_mask::FormatMaskSummary(pre_mask_api_version, cap_mask));
++    gpu_report::SetBool("vulkan.device.debug_mask.active", true);
++    if (!max_api_version_cvar.empty()) {
++      gpu_report::SetString("vulkan.device.debug_mask.max_api_version", max_api_version_cvar);
++    } else {
++      gpu_report::SetNull("vulkan.device.debug_mask.max_api_version");
+     }
+-    if (REXCVAR_GET(vulkan_require_geometry_shader) && !supported_features.geometryShader) {
+-      REXLOG_WARN(
+-          "Vulkan device '{}' doesn't support geometryShader, but "
+-          "vulkan_require_geometry_shader=true",
+-          properties.deviceName);
+-      return nullptr;
++    gpu_report::SetBool("vulkan.device.debug_mask.api_version_clamped",
++                        cap_mask.api_version_clamped);
++    gpu_report::SetEmptyArray("vulkan.device.debug_mask.disabled_extensions");
++    for (const std::string& ext_name : cap_mask.requested_disabled_extensions) {
++      gpu_report::AppendToArray("vulkan.device.debug_mask.disabled_extensions", ext_name);
+     }
+-    if (REXCVAR_GET(vulkan_require_fill_mode_non_solid) && !supported_features.fillModeNonSolid) {
+-      REXLOG_WARN(
+-          "Vulkan device '{}' doesn't support fillModeNonSolid, but "
+-          "vulkan_require_fill_mode_non_solid=true",
+-          properties.deviceName);
+-      return nullptr;
++    gpu_report::SetEmptyArray("vulkan.device.debug_mask.masked_extensions");
++    for (const std::string& ext_name : cap_mask.masked_extensions) {
++      gpu_report::AppendToArray("vulkan.device.debug_mask.masked_extensions", ext_name);
      }
    }
+ 
+@@ -153,7 +300,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+   const auto request_promoted_extension = [&](const char* const name, uint32_t const major,
+                                               uint32_t const minor, bool* const supported_ptr) {
+     assert_not_null(supported_ptr);
+-    if (properties.apiVersion >= VK_MAKE_API_VERSION(0, major, minor, 0)) {
++    if (cap_mask.IsExtensionDisabled(name)) {
++      *supported_ptr = false;
++    } else if (properties.apiVersion >= VK_MAKE_API_VERSION(0, major, minor, 0)) {
+       *supported_ptr = true;
+     } else {
+       requested_extensions.emplace(name, supported_ptr);
+@@ -249,42 +398,24 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+ #undef XE_UI_VULKAN_LOCAL_PROMOTED_EXTENSION
+ 
+   std::vector<const char*> enabled_extensions;
+-  {
+-    uint32_t supported_extension_count = 0;
+-    const VkResult get_supported_extension_count_result = ifn.vkEnumerateDeviceExtensionProperties(
+-        physical_device, nullptr, &supported_extension_count, nullptr);
+-    if (get_supported_extension_count_result != VK_SUCCESS &&
+-        get_supported_extension_count_result != VK_INCOMPLETE) {
+-      REXLOG_WARN("Failed to get the Vulkan device '{}' extension count", properties.deviceName);
+-      return nullptr;
++  for (const std::string& supported_extension : cap_mask.available_extensions) {
++    const auto requested_extension_it = requested_extensions.find(supported_extension);
++    if (requested_extension_it == requested_extensions.cend()) {
++      continue;
+     }
+-    if (supported_extension_count) {
+-      std::vector<VkExtensionProperties> supported_extensions(supported_extension_count);
+-      if (ifn.vkEnumerateDeviceExtensionProperties(physical_device, nullptr,
+-                                                   &supported_extension_count,
+-                                                   supported_extensions.data()) != VK_SUCCESS) {
+-        REXLOG_WARN("Failed to get the Vulkan device '{}' extensions", properties.deviceName);
+-        return nullptr;
+-      }
+-      assert_true(supported_extension_count == supported_extensions.size());
+-      for (const VkExtensionProperties& supported_extension : supported_extensions) {
+-        const auto requested_extension_it =
+-            requested_extensions.find(supported_extension.extensionName);
+-        if (requested_extension_it == requested_extensions.cend()) {
+-          continue;
+-        }
+-        assert_not_null(requested_extension_it->second);
+-        if (!*requested_extension_it->second) {
+-          enabled_extensions.emplace_back(requested_extension_it->first.c_str());
+-          *requested_extension_it->second = true;
+-        }
+-      }
++    assert_not_null(requested_extension_it->second);
++    if (!*requested_extension_it->second) {
++      enabled_extensions.emplace_back(requested_extension_it->first.c_str());
++      *requested_extension_it->second = true;
+     }
+   }
++  if (with_gpu_emulation) {
++    ext_1_3_KHR_dynamic_rendering = device->extensions_.ext_1_3_KHR_dynamic_rendering;
++  }
  
 -  if (with_swapchain && !device->extensions_.ext_KHR_swapchain) {
 -    REXLOG_WARN("Vulkan device '{}' doesn't support swapchains", properties.deviceName);
@@ -8046,7 +8447,7 @@ index 8197bb4..69db868 100644
    }
  
    VkDeviceCreateInfo device_create_info = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-@@ -430,21 +500,42 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -430,21 +561,42 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
      }
    }
  
@@ -8104,7 +8505,7 @@ index 8197bb4..69db868 100644
    }
  
    // Get the queues to create.
-@@ -522,6 +613,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -522,6 +674,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
    device->properties_.deviceID = properties.deviceID;
    rex::string::copy_truncating(device->properties_.deviceName, properties.deviceName,
                                 sizeof(device->properties_.deviceName));
@@ -8113,7 +8514,21 @@ index 8197bb4..69db868 100644
  
    REXLOG_INFO(
        "Vulkan device '{}': API {}.{}.{}, vendor 0x{:04X}, device 0x{:04X}, "
-@@ -549,32 +642,45 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -531,10 +685,10 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+       properties.vendorID, properties.deviceID, properties.driverVersion);
+   if (unclamped_api_version != properties.apiVersion) {
+     REXLOG_INFO(
+-        "Device supports Vulkan API {}.{}.{}, but the used version is limited "
+-        "by the instance",
++        "Device supports Vulkan API {}.{}.{}, but the used version is limited {}",
+         VK_VERSION_MAJOR(unclamped_api_version), VK_VERSION_MINOR(unclamped_api_version),
+-        VK_VERSION_PATCH(unclamped_api_version));
++        VK_VERSION_PATCH(unclamped_api_version),
++        cap_mask.api_version_clamped ? "by vulkan_debug_max_api_version" : "by the instance");
+   }
+ 
+   REXLOG_INFO("Enabled Vulkan device extensions:");
+@@ -549,32 +703,45 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
    VkPhysicalDeviceFeatures enabled_features = {};
    device_create_info.pEnabledFeatures = &enabled_features;
  
@@ -8177,7 +8592,7 @@ index 8197bb4..69db868 100644
    REXLOG_INFO("* " #name);
  
    if (ext_1_2_KHR_driver_properties) {
-@@ -588,61 +694,37 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -588,65 +755,50 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
                  properties_1_2_KHR_driver_properties.conformanceVersion.minor,
                  properties_1_2_KHR_driver_properties.conformanceVersion.subminor,
                  properties_1_2_KHR_driver_properties.conformanceVersion.patch);
@@ -8266,7 +8681,33 @@ index 8197bb4..69db868 100644
    }
  
    if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
-@@ -747,6 +829,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+     if (with_gpu_emulation) {
++      if (cap_mask.IsExtensionDisabled("VK_KHR_sampler_mirror_clamp_to_edge")) {
++        features_1_2.supported.samplerMirrorClampToEdge = VK_FALSE;
++      }
++      if (cap_mask.IsExtensionDisabled("VK_KHR_uniform_buffer_standard_layout")) {
++        features_1_2.supported.uniformBufferStandardLayout = VK_FALSE;
++      }
++      if (cap_mask.IsExtensionDisabled("VK_EXT_scalar_block_layout")) {
++        features_1_2.supported.scalarBlockLayout = VK_FALSE;
++      }
+       XE_UI_VULKAN_FEATURE_2(features_1_2, samplerMirrorClampToEdge);
+       XE_UI_VULKAN_FEATURE_2(features_1_2, uniformBufferStandardLayout);
+       XE_UI_VULKAN_FEATURE_2(features_1_2, scalarBlockLayout);
+@@ -659,6 +811,12 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+ 
+   if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 3, 0)) {
+     if (with_gpu_emulation) {
++      if (cap_mask.IsExtensionDisabled("VK_EXT_shader_demote_to_helper_invocation")) {
++        features_1_3.supported.shaderDemoteToHelperInvocation = VK_FALSE;
++      }
++      if (cap_mask.IsExtensionDisabled("VK_KHR_dynamic_rendering")) {
++        features_1_3.supported.dynamicRendering = VK_FALSE;
++      }
+       XE_UI_VULKAN_FEATURE_2(features_1_3, shaderDemoteToHelperInvocation);
+       XE_UI_VULKAN_FEATURE_2(features_1_3, dynamicRendering);
+     }
+@@ -747,6 +905,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
          "Failed to create a Vulkan logical device from the physical device "
          "'{}': {}",
          properties.deviceName, vk::to_string(vk::Result(device_create_result)));
@@ -8274,7 +8715,7 @@ index 8197bb4..69db868 100644
      return nullptr;
    }
  
-@@ -809,6 +892,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -809,6 +968,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
    if (!functions_loaded) {
      REXLOG_ERROR("Failed to get all Vulkan device function pointers for '{}'",
                   properties.deviceName);
@@ -8282,7 +8723,7 @@ index 8197bb4..69db868 100644
      return nullptr;
    }
  
-@@ -829,6 +913,17 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -829,6 +989,17 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
  
    VkPhysicalDeviceMemoryProperties memory_properties;
    ifn.vkGetPhysicalDeviceMemoryProperties(physical_device, &memory_properties);
@@ -8300,7 +8741,7 @@ index 8197bb4..69db868 100644
    for (uint32_t memory_type_index = 0; memory_type_index < memory_properties.memoryTypeCount;
         ++memory_type_index) {
      const uint32_t memory_type_bit = uint32_t(1) << memory_type_index;
-@@ -864,6 +959,10 @@ VulkanDevice::VulkanDevice(const VulkanInstance* const vulkan_instance,
+@@ -864,6 +1035,10 @@ VulkanDevice::VulkanDevice(const VulkanInstance* const vulkan_instance,
    assert_not_null(physical_device);
  }
  

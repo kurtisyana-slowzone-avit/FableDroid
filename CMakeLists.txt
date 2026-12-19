@@ -201,7 +201,9 @@ endif()
 # bottom of fable2_func_trace.h (which redefines REX_FUNC_PROLOGUE) runs with
 # the generated pch already loaded, and the patched macro is baked into the
 # PCH used by every recompiled TU.
-if(TARGET fable_2_recomp)
+option(FABLE2_ANDROID_FUNC_TRACE
+    "Enable guest function-call prologue hook (fable2_func_trace.h) on Android" OFF)
+if(TARGET fable_2_recomp AND (NOT ANDROID OR FABLE2_ANDROID_FUNC_TRACE))
     target_precompile_headers(fable_2_recomp PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/core/fable2_func_trace.h)
 endif()

@@ -83,6 +83,13 @@ REXCVAR_DEFINE_BOOL(skipHash, false, "Launch",
                     "(useful for a modified or non-catalogue XEX). Pass "
                     "--skipHash on the command line.");
 
+// Background guest allocator-table watch thread (Fable2App::OnPostSetup).
+// Off by default so release/Android runs do not wake a core every 2 ms or
+// periodically re-parse /proc/self/maps.
+REXCVAR_DEFINE_BOOL(fable2_alloc_watch, false, "Diagnostics",
+                    "Enable the background guest allocator-table polling monitor "
+                    "(diagnostic only; off by default).");
+
 #ifdef _WIN32
 // Hybrid-graphics laptops (Intel/AMD iGPU + NVIDIA/AMD dGPU): ask the drivers
 // to run us on the discrete GPU. Without this Windows may hand the game the

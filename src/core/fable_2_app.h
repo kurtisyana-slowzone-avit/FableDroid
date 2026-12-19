@@ -75,11 +75,22 @@ rex::ui::Presenter* GetWindowPresenter(rex::ui::Window* w) {
 class Fable2App : public rex::ReXApp {
  public:
   using rex::ReXApp::ReXApp;
+  ~Fable2App() override { StopAllocWatch(); }
 
   static std::unique_ptr<rex::ui::WindowedApp> Create(
       rex::ui::WindowedAppContext& ctx) {
     return std::unique_ptr<Fable2App>(new Fable2App(ctx, "fable_2",
         PPCImageConfig));
+  }
+
+  std::atomic<bool> alloc_watch_stop_{false};
+  std::thread alloc_watch_thread_;
+
+  void StopAllocWatch() {
+    alloc_watch_stop_.store(true, std::memory_order_relaxed);
+    if (alloc_watch_thread_.joinable()) {
+      alloc_watch_thread_.join();
+    }
   }
 
   // Remote control (AI input channel) - see plans/ai-remote-input-control.md
@@ -233,105 +244,114 @@ class Fable2App : public rex::ReXApp {
     // plugin); read the last snapshot and expose it as FrameStats so the
     // overlay's "Guest: X FPS (Y ms)" line works on every runtime build.
 
-    // Background monitor for the table-zeroing / init-ordering bug. Runs on a
-    // SEPARATE OS thread with hardcoded stable addresses (no recompiled probe
-    // dependency), so it does not perturb the recompiled hot path that the
-    // race depends on. It samples the allocator table continuously from t=0
-    // and distinguishes:
-    //   (A) table valid then zeroed  -> "HEAD WENT NULL" after "FIRST VALID"
-    //   (B) never valid (consumer first) -> only "null" ever, no "FIRST VALID"
-    std::thread([]() {
-      using namespace fable2::allocwatch;
-      const uintptr_t base = kGuestBase;  // 0x100000000, stable
-      auto t0 = std::chrono::steady_clock::now();
-      auto ms = [&] { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(); };
-      // The guest arena is commit-on-fault; a page may be uncommitted when we
-      // sample early. Use VirtualQuery to only read committed pages, so an
-      // early sample is skipped instead of faulting the monitor thread.
-      // (Linux/Android: the analogue is a /proc/self/maps scan; PROT_NONE
-      // arena pages show up in maps but are not safe to read, so require
-      // r+w permissions, refreshed periodically.)
-      auto committed = [](const volatile void* p) {
+    // Background monitor for the table-zeroing / init-ordering bug. Gated
+    // behind the `fable2_alloc_watch` cvar (default false) so normal runs do
+    // not spawn a 2 ms polling thread or repeatedly parse /proc/self/maps.
+    if (rex::cvar::GetFlagByName("fable2_alloc_watch") == "true") {
+      StopAllocWatch();
+      alloc_watch_stop_.store(false, std::memory_order_relaxed);
+      alloc_watch_thread_ = std::thread([this]() {
+        using namespace fable2::allocwatch;
+        const uintptr_t base = kGuestBase;  // 0x100000000, stable
+        auto t0 = std::chrono::steady_clock::now();
+        auto ms = [&] {
+          return std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - t0)
+              .count();
+        };
+        std::vector<std::pair<uintptr_t, uintptr_t>> rw_ranges;
+        std::chrono::steady_clock::time_point last_refresh{};
+        auto committed = [&](const volatile void* p) {
 #ifdef _WIN32
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (::VirtualQuery(const_cast<void*>(const_cast<const void*>(p)), &mbi, sizeof(mbi)) == 0) return false;
-        return mbi.State == MEM_COMMIT &&
-               (mbi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY)) != 0;
+          MEMORY_BASIC_INFORMATION mbi{};
+          if (::VirtualQuery(const_cast<void*>(const_cast<const void*>(p)),
+                             &mbi, sizeof(mbi)) == 0)
+            return false;
+          return mbi.State == MEM_COMMIT &&
+                 (mbi.Protect &
+                  (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY)) != 0;
 #else
-        static std::vector<std::pair<uintptr_t, uintptr_t>> rw_ranges;
-        static std::chrono::steady_clock::time_point last_refresh{};
-        auto now = std::chrono::steady_clock::now();
-        if (now - last_refresh > std::chrono::milliseconds(500)) {
-          last_refresh = now;
-          rw_ranges.clear();
-          std::ifstream maps("/proc/self/maps");
-          std::string line;
-          while (std::getline(maps, line)) {
-            uintptr_t lo = 0, hi = 0;
-            char dash = 0;
-            std::istringstream iss(line);
-            if (!(iss >> std::hex >> lo >> dash >> hi)) continue;
-            std::string perms;
-            iss >> perms;
-            if (perms.find('r') != std::string::npos &&
-                perms.find('w') != std::string::npos) {
-              rw_ranges.emplace_back(lo, hi);
+          auto now = std::chrono::steady_clock::now();
+          if (now - last_refresh > std::chrono::milliseconds(500)) {
+            last_refresh = now;
+            rw_ranges.clear();
+            std::ifstream maps("/proc/self/maps");
+            std::string line;
+            while (std::getline(maps, line)) {
+              uintptr_t lo = 0, hi = 0;
+              char dash = 0;
+              std::istringstream iss(line);
+              if (!(iss >> std::hex >> lo >> dash >> hi)) continue;
+              std::string perms;
+              iss >> perms;
+              if (perms.find('r') != std::string::npos &&
+                  perms.find('w') != std::string::npos) {
+                rw_ranges.emplace_back(lo, hi);
+              }
             }
           }
-        }
-        const auto a = reinterpret_cast<uintptr_t>(p);
-        for (const auto& r : rw_ranges) {
-          if (a >= r.first && a < r.second) return true;
-        }
-        return false;
+          const auto a = reinterpret_cast<uintptr_t>(p);
+          for (const auto& r : rw_ranges) {
+            if (a >= r.first && a < r.second) return true;
+          }
+          return false;
 #endif
-      };
-      auto safe_sample = [&](uint32_t& tbl, uint32_t& flag, uint32_t& head) -> bool {
-        tbl = flag = head = 0;
-        if (!committed(GuestPtr(base, kTablePtrGuest))) return false;
-        tbl = *GuestPtr(base, kTablePtrGuest);
-        flag = *GuestByte(base, kFlagGuestAddr);
-        if (tbl != 0) {
-          if (!committed(GuestPtr(base, tbl + 12))) return false;
-          head = *GuestPtr(base, tbl + 12);
-        }
-        return true;
-      };
-      bool first_valid = false;
-      bool ever_valid = false;
-      int null_samples = 0;
-      while (true) {
-        uint32_t tbl, flag, head;
-        if (!safe_sample(tbl, flag, head)) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(5));
-          continue;  // page not committed yet
-        }
-        if (tbl != 0 && head != 0 && !first_valid) {
-          first_valid = true; ever_valid = true;
-          REXSYS_ERROR("[alloc-watch] FIRST VALID head: t={}ms tbl@83496BD4=0x{:08X} head=0x{:08X} flag=0x{:02X}",
-                       ms(), tbl, head, flag);
-        }
-        if (tbl != 0 && head != 0) ever_valid = true;
-        // Log the transition valid->null (the zeroing) with full context.
-        static uint32_t s_prev_head = 0;
-        static bool s_have_prev = false;
-        if (tbl != 0) {
-          if (s_have_prev && s_prev_head != 0 && head == 0) {
-            uint32_t ev = null_samples++;
-            if (ev < 6) {
-              REXSYS_ERROR("[alloc-watch] HEAD WENT NULL: t={}ms tbl=0x{:08X} prevHead=0x{:08X} flag=0x{:02X} ever_valid={} ; dump:",
-                           ms(), tbl, s_prev_head, flag, ever_valid);
-              for (int o = 0; o < 20; o += 4)
-                REXSYS_ERROR("[alloc-watch]   table+{:2d}=0x{:08X}", o, *GuestPtr(base, tbl + o));
-              for (uint32_t a = 0x83496BC0; a < 0x83496BF0; a += 4)
-                REXSYS_ERROR("[alloc-watch]   0x{:08X}=0x{:08X}", a, *GuestPtr(base, a));
-            }
+        };
+        auto safe_sample = [&](uint32_t& tbl, uint32_t& flag,
+                               uint32_t& head) -> bool {
+          tbl = flag = head = 0;
+          if (!committed(GuestPtr(base, kTablePtrGuest))) return false;
+          tbl = *GuestPtr(base, kTablePtrGuest);
+          flag = *GuestByte(base, kFlagGuestAddr);
+          if (tbl != 0) {
+            if (!committed(GuestPtr(base, tbl + 12))) return false;
+            head = *GuestPtr(base, tbl + 12);
           }
-          s_prev_head = head; s_have_prev = true;
+          return true;
+        };
+        bool first_valid = false;
+        bool ever_valid = false;
+        int null_samples = 0;
+        uint32_t prev_head = 0;
+        bool have_prev = false;
+        while (!alloc_watch_stop_.load(std::memory_order_relaxed)) {
+          uint32_t tbl, flag, head;
+          if (!safe_sample(tbl, flag, head)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            continue;  // page not committed yet
+          }
+          if (tbl != 0 && head != 0 && !first_valid) {
+            first_valid = true;
+            ever_valid = true;
+            REXSYS_ERROR(
+                "[alloc-watch] FIRST VALID head: t={}ms tbl@83496BD4=0x{:08X} "
+                "head=0x{:08X} flag=0x{:02X}",
+                ms(), tbl, head, flag);
+          }
+          if (tbl != 0 && head != 0) ever_valid = true;
+          if (tbl != 0) {
+            if (have_prev && prev_head != 0 && head == 0) {
+              uint32_t ev = null_samples++;
+              if (ev < 6) {
+                REXSYS_ERROR(
+                    "[alloc-watch] HEAD WENT NULL: t={}ms tbl=0x{:08X} "
+                    "prevHead=0x{:08X} flag=0x{:02X} ever_valid={} ; dump:",
+                    ms(), tbl, prev_head, flag, ever_valid);
+                for (int o = 0; o < 20; o += 4)
+                  REXSYS_ERROR("[alloc-watch]   table+{:2d}=0x{:08X}", o,
+                               *GuestPtr(base, tbl + o));
+                for (uint32_t a = 0x83496BC0; a < 0x83496BF0; a += 4)
+                  REXSYS_ERROR("[alloc-watch]   0x{:08X}=0x{:08X}", a,
+                               *GuestPtr(base, a));
+              }
+            }
+            prev_head = head;
+            have_prev = true;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-      }
-    }).detach();
+      });
+    }
 
     SetGuestFrameStats([]() {
       rex::ui::FrameStats stats;
@@ -434,14 +454,15 @@ class Fable2App : public rex::ReXApp {
 #endif  // FABLE2_REMOTE_CONTROL
   }
 
-#ifdef FABLE2_REMOTE_CONTROL
-  // Stop the state classifier thread, then the remote control server threads,
-  // before anything else tears down.
+  // Stop any diagnostic monitor thread (and, in debug builds, the state
+  // classifier and remote control server) before tearing down the runtime.
   void OnShutdown() override {
+    StopAllocWatch();
+#ifdef FABLE2_REMOTE_CONTROL
     fable2::stateprobe::stop();
     remote_server_.Stop();
-  }
 #endif  // FABLE2_REMOTE_CONTROL
+  }
   // Apply the game patches (see src/core/fable2_patches.h) once the SDK has
   // decrypted default.xex into the guest arena, before the module launches.
   // Each patch is switched on by a [patches] key in fable2_config.toml

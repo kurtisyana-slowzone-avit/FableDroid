@@ -780,6 +780,67 @@ index b3947e0..492375a 100644
      WriteCsvFrame();
  #endif
    }
+diff --git a/include/rex/platform/android_perf_hint.h b/include/rex/platform/android_perf_hint.h
+new file mode 100644
+index 0000000..0d1e0cb
+--- /dev/null
++++ b/include/rex/platform/android_perf_hint.h
+@@ -0,0 +1,55 @@
++// Copyright 2026 Fable II Recomp contributors.
++// Released under the BSD license; see LICENSE in the root for more details.
++//
++// Android Dynamic Performance Framework (ADPF) hint session helper.
++// Resolves APerformanceHint_* symbols dynamically from libandroid.so via dlsym
++// so builds targeting minSdk 31 (Android 12) load cleanly and enable hints on
++// Android 13+ (API 33+) when `android_performance_hint` is true.
++// Compiles to zero-cost inline stubs off Android.
++
++#pragma once
++
++#include <cstdint>
++
++#include <rex/cvar.h>
++#include <rex/platform.h>
++
++#if REX_PLATFORM_ANDROID
++REXCVAR_DECLARE(bool, android_performance_hint);
++#endif
++
++namespace rex::platform::android_perf_hint {
++
++#if REX_PLATFORM_ANDROID
++
++inline bool IsEnabled() { return REXCVAR_GET(android_performance_hint); }
++
++// Registers the calling thread's Linux tid as the guest swap thread (VdSwap).
++// Safe on hot paths: caches gettid() in thread_local storage and only writes
++// an atomic when the tid changes.
++void RegisterGuestSwapThread();
++
++// Registers the calling thread's Linux tid as the GPU command processor thread.
++void RegisterGpuThread();
++
++// Reports actual CPU work duration and target frame duration (nanoseconds) for
++// the completed frame. Lazily loads ADPF symbols via dlsym, creates or
++// recreates the APerformanceHintSession when the registered thread set changes,
++// and updates the target duration if it changed.
++void ReportFrame(int64_t actual_work_ns, int64_t target_duration_ns);
++
++// Closes any active APerformanceHintSession and clears tracked thread IDs.
++// Idempotent; safe to call even if hints were never enabled.
++void Shutdown();
++
++#else
++
++inline constexpr bool IsEnabled() { return false; }
++inline void RegisterGuestSwapThread() {}
++inline void RegisterGpuThread() {}
++inline void ReportFrame(int64_t /*actual_work_ns*/, int64_t /*target_duration_ns*/) {}
++inline void Shutdown() {}
++
++#endif
++
++}  // namespace rex::platform::android_perf_hint
 diff --git a/include/rex/platform/dynlib.h b/include/rex/platform/dynlib.h
 index e3fc40d..eb6771d 100644
 --- a/include/rex/platform/dynlib.h
@@ -1681,7 +1742,7 @@ index cbdd7f7..2e0070a 100644
  }
  
 diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
-index 1ddafd0..84a3ad9 100644
+index 1ddafd0..f0748d2 100644
 --- a/src/core/CMakeLists.txt
 +++ b/src/core/CMakeLists.txt
 @@ -63,6 +63,7 @@ elseif(UNIX)
@@ -1692,18 +1753,269 @@ index 1ddafd0..84a3ad9 100644
          fiber_posix.cpp
          mapped_memory_posix.cpp
          math_gcc.cpp
-@@ -98,7 +99,10 @@ target_include_directories(rexcore PRIVATE
+@@ -98,7 +99,11 @@ target_include_directories(rexcore PRIVATE
      ${PROJECT_SOURCE_DIR}/thirdparty/cli11/include
  )
  
 -if(APPLE)
 +if(ANDROID)
++    target_sources(rexcore PRIVATE android_perf_hint.cpp)
 +    # pthread/rt live in bionic libc.
 +    target_link_libraries(rexcore PRIVATE dl log android)
 +elseif(APPLE)
      target_link_libraries(rexcore PRIVATE pthread)
  elseif(UNIX)
      target_link_libraries(rexcore PRIVATE pthread rt dl)
+diff --git a/src/core/android_perf_hint.cpp b/src/core/android_perf_hint.cpp
+new file mode 100644
+index 0000000..f532734
+--- /dev/null
++++ b/src/core/android_perf_hint.cpp
+@@ -0,0 +1,244 @@
++// Copyright 2026 Fable II Recomp contributors.
++// Released under the BSD license; see LICENSE in the root for more details.
++
++#include <rex/platform/android_perf_hint.h>
++
++#if REX_PLATFORM_ANDROID
++
++#include <dlfcn.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cerrno>
++#include <cstddef>
++#include <mutex>
++#include <vector>
++
++#include <rex/logging.h>
++
++REXCVAR_DEFINE_BOOL(android_performance_hint, false, "Performance",
++                    "Report per-frame CPU work duration to Android Dynamic Performance Framework "
++                    "(ADPF) via APerformanceHintSession on Android 13+ (API 33+)")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
++namespace rex::platform::android_perf_hint {
++
++namespace {
++
++// Opaque handles matching <android/performance_hint.h> (introduced in API 33).
++struct APerformanceHintManager;
++struct APerformanceHintSession;
++
++using FnGetManager = APerformanceHintManager* (*)();
++using FnCreateSession = APerformanceHintSession* (*)(APerformanceHintManager*, const int32_t*,
++                                                     size_t, int64_t);
++using FnUpdateTargetWorkDuration = int (*)(APerformanceHintSession*, int64_t);
++using FnReportActualWorkDuration = int (*)(APerformanceHintSession*, int64_t);
++using FnCloseSession = void (*)(APerformanceHintSession*);
++
++constexpr int64_t kDefaultTargetWorkDurationNs = 33333333LL;  // 30 FPS
++
++struct PerfHintState {
++  std::atomic<int32_t> gpu_tid{0};
++  std::atomic<int32_t> guest_swap_tid{0};
++
++  std::mutex mutex;
++  void* libandroid = nullptr;
++  FnGetManager fn_get_manager = nullptr;
++  FnCreateSession fn_create_session = nullptr;
++  FnUpdateTargetWorkDuration fn_update_target = nullptr;
++  FnReportActualWorkDuration fn_report_actual = nullptr;
++  FnCloseSession fn_close_session = nullptr;
++
++  bool symbols_checked = false;
++  bool symbols_available = false;
++  APerformanceHintManager* manager = nullptr;
++  APerformanceHintSession* session = nullptr;
++  std::vector<int32_t> session_tids;
++  std::vector<int32_t> failed_tids;
++  int64_t session_target_ns = 0;
++
++  ~PerfHintState() {
++    CloseSessionLocked();
++    if (libandroid != nullptr) {
++      dlclose(libandroid);
++      libandroid = nullptr;
++    }
++  }
++
++  void CloseSessionLocked() {
++    if (session != nullptr && fn_close_session != nullptr) {
++      fn_close_session(session);
++    }
++    session = nullptr;
++    session_tids.clear();
++    session_target_ns = 0;
++  }
++
++  bool EnsureSymbolsLoadedLocked() {
++    if (symbols_checked) {
++      return symbols_available;
++    }
++    symbols_checked = true;
++
++    libandroid = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
++    if (libandroid == nullptr) {
++      REXLOG_INFO(
++          "ADPF: failed to open libandroid.so; APerformanceHint performance hints disabled");
++      return false;
++    }
++
++    fn_get_manager = reinterpret_cast<FnGetManager>(
++        dlsym(libandroid, "APerformanceHint_getManager"));
++    fn_create_session = reinterpret_cast<FnCreateSession>(
++        dlsym(libandroid, "APerformanceHint_createSession"));
++    fn_update_target = reinterpret_cast<FnUpdateTargetWorkDuration>(
++        dlsym(libandroid, "APerformanceHint_updateTargetWorkDuration"));
++    fn_report_actual = reinterpret_cast<FnReportActualWorkDuration>(
++        dlsym(libandroid, "APerformanceHint_reportActualWorkDuration"));
++    fn_close_session = reinterpret_cast<FnCloseSession>(
++        dlsym(libandroid, "APerformanceHint_closeSession"));
++
++    if (fn_get_manager == nullptr || fn_create_session == nullptr ||
++        fn_update_target == nullptr || fn_report_actual == nullptr ||
++        fn_close_session == nullptr) {
++      REXLOG_INFO(
++          "ADPF: APerformanceHint symbols unavailable (Android API < 33); performance hints "
++          "disabled");
++      dlclose(libandroid);
++      libandroid = nullptr;
++      return false;
++    }
++
++    manager = fn_get_manager();
++    if (manager == nullptr) {
++      REXLOG_INFO(
++          "ADPF: APerformanceHint_getManager returned null; performance hints unavailable on "
++          "this device");
++      return false;
++    }
++
++    symbols_available = true;
++    return true;
++  }
++};
++
++PerfHintState& State() {
++  static PerfHintState state;
++  return state;
++}
++
++int32_t CurrentTid() {
++  thread_local const int32_t tid = static_cast<int32_t>(gettid());
++  return tid;
++}
++
++std::vector<int32_t> CollectCurrentTids(const PerfHintState& state) {
++  std::vector<int32_t> tids;
++  tids.reserve(2);
++  const int32_t gpu = state.gpu_tid.load(std::memory_order_acquire);
++  const int32_t guest = state.guest_swap_tid.load(std::memory_order_acquire);
++  if (gpu > 0) {
++    tids.push_back(gpu);
++  }
++  if (guest > 0 && guest != gpu) {
++    tids.push_back(guest);
++  }
++  return tids;
++}
++
++}  // namespace
++
++void RegisterGuestSwapThread() {
++  const int32_t tid = CurrentTid();
++  if (tid <= 0) {
++    return;
++  }
++  auto& slot = State().guest_swap_tid;
++  if (slot.load(std::memory_order_relaxed) != tid) {
++    slot.store(tid, std::memory_order_release);
++  }
++}
++
++void RegisterGpuThread() {
++  const int32_t tid = CurrentTid();
++  if (tid <= 0) {
++    return;
++  }
++  auto& slot = State().gpu_tid;
++  if (slot.load(std::memory_order_relaxed) != tid) {
++    slot.store(tid, std::memory_order_release);
++  }
++}
++
++void ReportFrame(int64_t actual_work_ns, int64_t target_duration_ns) {
++  RegisterGpuThread();
++
++  PerfHintState& state = State();
++  std::lock_guard<std::mutex> lock(state.mutex);
++  if (!state.EnsureSymbolsLoadedLocked()) {
++    return;
++  }
++
++  const std::vector<int32_t> current_tids = CollectCurrentTids(state);
++  if (current_tids.empty()) {
++    return;
++  }
++
++  const int64_t target_ns =
++      target_duration_ns > 0 ? target_duration_ns : kDefaultTargetWorkDurationNs;
++
++  if (state.session == nullptr || state.session_tids != current_tids) {
++    if (state.session == nullptr && state.failed_tids == current_tids) {
++      // Avoid retrying session creation every frame when the device rejected
++      // this exact thread set; retry automatically if thread IDs change.
++      return;
++    }
++    const bool recreating = (state.session != nullptr);
++    state.CloseSessionLocked();
++    state.session =
++        state.fn_create_session(state.manager, current_tids.data(), current_tids.size(), target_ns);
++    if (state.session == nullptr) {
++      REXLOG_WARN("ADPF: APerformanceHint_createSession returned null for {} thread(s)",
++                  current_tids.size());
++      state.failed_tids = current_tids;
++      return;
++    }
++    state.failed_tids.clear();
++    state.session_tids = current_tids;
++    state.session_target_ns = target_ns;
++    REXLOG_INFO("ADPF: {} APerformanceHintSession with {} thread(s), target={} ns",
++                recreating ? "recreated" : "created", current_tids.size(), target_ns);
++  }
++
++  if (target_ns != state.session_target_ns) {
++    const int rc = state.fn_update_target(state.session, target_ns);
++    if (rc == 0) {
++      state.session_target_ns = target_ns;
++    } else if (rc == EPIPE) {
++      state.CloseSessionLocked();
++      return;
++    }
++  }
++
++  const int64_t work_ns = std::max<int64_t>(1, actual_work_ns);
++  const int rc = state.fn_report_actual(state.session, work_ns);
++  if (rc == EPIPE) {
++    REXLOG_WARN("ADPF: hint session pipe broken (EPIPE); will recreate on next swap");
++    state.CloseSessionLocked();
++  }
++}
++
++void Shutdown() {
++  PerfHintState& state = State();
++  std::lock_guard<std::mutex> lock(state.mutex);
++  state.CloseSessionLocked();
++  state.failed_tids.clear();
++  state.gpu_tid.store(0, std::memory_order_release);
++  state.guest_swap_tid.store(0, std::memory_order_release);
++}
++
++}  // namespace rex::platform::android_perf_hint
++
++#endif  // REX_PLATFORM_ANDROID
 diff --git a/src/core/exception_handler_win.cpp b/src/core/exception_handler_win.cpp
 index 4a9b1ee..00c37fa 100644
 --- a/src/core/exception_handler_win.cpp
@@ -2299,7 +2611,7 @@ index a25e6b7..be35c3a 100644
      vulkan/render_target_cache.cpp
      vulkan/shader.cpp
 diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
-index dcbcbbc..e2d3f99 100644
+index dcbcbbc..fafbfed 100644
 --- a/src/graphics/command_processor.cpp
 +++ b/src/graphics/command_processor.cpp
 @@ -11,6 +11,7 @@
@@ -2318,7 +2630,13 @@ index dcbcbbc..e2d3f99 100644
  #include <rex/graphics/flags.h>
  #include <rex/graphics/graphics_system.h>
  #include <rex/graphics/pipeline/texture/info.h>
-@@ -39,6 +41,8 @@
+@@ -34,11 +36,14 @@
+ #include <rex/math.h>
+ #include <rex/memory.h>
+ #include <rex/memory/ring_buffer.h>
++#include <rex/platform/android_perf_hint.h>
+ #include <rex/stream.h>
+ #include <rex/system/kernel_state.h>
  #include <rex/system/user_module.h>
  
  REXCVAR_DEFINE_BOOL(vsync, true, "GPU", "Enable vertical sync");
@@ -2327,7 +2645,7 @@ index dcbcbbc..e2d3f99 100644
  
  REXCVAR_DEFINE_INT32(frame_limit, 0, "GPU",
                       "Host guest-frame swap limit in FPS (0 = unlimited). "
-@@ -46,6 +50,13 @@ REXCVAR_DEFINE_INT32(frame_limit, 0, "GPU",
+@@ -46,6 +51,13 @@ REXCVAR_DEFINE_INT32(frame_limit, 0, "GPU",
      .range(0, 240)
      .lifecycle(rex::cvar::Lifecycle::kHotReload);
  
@@ -2341,7 +2659,7 @@ index dcbcbbc..e2d3f99 100644
  REXCVAR_DEFINE_BOOL(clear_memory_page_state, true, "GPU",
                      "Refresh page-valid state from GPU-written memory at frame end. "
                      "Disable for minor CPU overhead reduction, but may break memory coherency.")
-@@ -125,6 +136,27 @@ REXCVAR_DEFINE_INT32(async_pipeline_wait_timeout_ms, 5000, "GPU",
+@@ -125,6 +137,27 @@ REXCVAR_DEFINE_INT32(async_pipeline_wait_timeout_ms, 5000, "GPU",
  
  namespace rex::graphics {
  
@@ -2369,7 +2687,24 @@ index dcbcbbc..e2d3f99 100644
  using namespace rex::graphics::xenos;
  
  namespace {
-@@ -332,6 +364,8 @@ void CommandProcessor::WorkerThreadMain() {
+@@ -156,7 +189,7 @@ CommandProcessor::CommandProcessor(GraphicsSystem* graphics_system,
+   assert_not_null(write_ptr_index_event_);
+ }
+ 
+-CommandProcessor::~CommandProcessor() = default;
++CommandProcessor::~CommandProcessor() { rex::platform::android_perf_hint::Shutdown(); }
+ 
+ bool CommandProcessor::Initialize() {
+   // Initialize the gamma ramps to their default (linear) values - taken from
+@@ -195,6 +228,7 @@ void CommandProcessor::Shutdown() {
+   write_ptr_index_event_->Set();
+   worker_thread_->Wait(0, 0, 0, nullptr);
+   worker_thread_.reset();
++  rex::platform::android_perf_hint::Shutdown();
+ }
+ 
+ void CommandProcessor::InitializeShaderStorage(const std::filesystem::path& cache_root,
+@@ -332,6 +366,8 @@ void CommandProcessor::WorkerThreadMain() {
        // We've run out of commands to execute.
        // We spin here waiting for new ones, as the overhead of waiting on our
        // event is too high.
@@ -2378,7 +2713,7 @@ index dcbcbbc..e2d3f99 100644
        PrepareForWait();
        uint32_t loop_count = 0;
        do {
-@@ -348,6 +382,9 @@ void CommandProcessor::WorkerThreadMain() {
+@@ -348,6 +384,9 @@ void CommandProcessor::WorkerThreadMain() {
        } while (worker_running_ && pending_fns_.empty() &&
                 (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index));
        ReturnFromWait();
@@ -2388,7 +2723,7 @@ index dcbcbbc..e2d3f99 100644
        if (!worker_running_ || !pending_fns_.empty()) {
          continue;
        }
-@@ -818,6 +855,13 @@ bool CommandProcessor::ExecutePacketType0(memory::RingBuffer* reader, uint32_t p
+@@ -818,6 +857,13 @@ bool CommandProcessor::ExecutePacketType0(memory::RingBuffer* reader, uint32_t p
  
    uint32_t base_index = (packet & 0x7FFF);
    uint32_t write_one_reg = (packet >> 15) & 0x1;
@@ -2402,7 +2737,7 @@ index dcbcbbc..e2d3f99 100644
    for (uint32_t m = 0; m < count; m++) {
      uint32_t reg_data = reader->ReadAndSwap<uint32_t>();
      uint32_t target_index = write_one_reg ? base_index : base_index + m;
-@@ -863,9 +907,11 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
+@@ -863,9 +909,11 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
    if (packet & 1) {
      bool any_pass = (bin_select_ & bin_mask_) != 0;
      if (!any_pass || opcode == PM4_XE_SWAP) {
@@ -2414,7 +2749,7 @@ index dcbcbbc..e2d3f99 100644
    }
  
    bool result = false;
-@@ -957,11 +1003,17 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
+@@ -957,11 +1005,17 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
      case PM4_SET_BIN_SELECT_LO: {
        uint32_t value = reader->ReadAndSwap<uint32_t>();
        bin_select_ = (bin_select_ & 0xFFFFFFFF00000000ull) | value;
@@ -2432,7 +2767,7 @@ index dcbcbbc..e2d3f99 100644
        result = true;
      } break;
      case PM4_SET_BIN_MASK: {
-@@ -976,6 +1028,9 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
+@@ -976,6 +1030,9 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
        uint64_t val_hi = reader->ReadAndSwap<uint32_t>();
        uint64_t val_lo = reader->ReadAndSwap<uint32_t>();
        bin_select_ = (val_hi << 32) | val_lo;
@@ -2442,19 +2777,24 @@ index dcbcbbc..e2d3f99 100644
        result = true;
      } break;
      case PM4_CONTEXT_UPDATE: {
-@@ -1046,7 +1101,11 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
+@@ -1046,7 +1103,15 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
                                                    uint32_t count) {
    SCOPE_profile_cpu_f("gpu");
  
+-  frame_limiter_.Pace(REXCVAR_GET(frame_limit));
 +  swap_timing_capture_.Arm(REXCVAR_GET(capture_swap_timing_frames));
 +  const bool timing = swap_timing_capture_.active();
++  const int32_t frame_limit_fps = REXCVAR_GET(frame_limit);
++  const bool perf_hint_enabled = rex::platform::android_perf_hint::IsEnabled();
 +  const int64_t pace_start = timing ? SwapTimingCapture::Now() : 0;
-   frame_limiter_.Pace(REXCVAR_GET(frame_limit));
++  const int64_t adpf_pace_start = perf_hint_enabled ? rex::graphics::swap_pacing::NowNs() : 0;
++  frame_limiter_.Pace(frame_limit_fps);
 +  const int64_t timing_sample = timing ? SwapTimingCapture::Now() : 0;
++  const int64_t adpf_pace_end = perf_hint_enabled ? rex::graphics::swap_pacing::NowNs() : 0;
  
    // The small guest FPS readout also works in Release, where the full
    // profiling macros compile out. Shared runtime counters feed the F3 UI.
-@@ -1058,6 +1117,27 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
+@@ -1058,6 +1123,27 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
  #endif
    rex::perf::Profiler::Flip();
  
@@ -2482,7 +2822,7 @@ index dcbcbbc..e2d3f99 100644
    // Xenia-specific VdSwap hook.
    // VdSwap will post this to tell us we need to swap the screen/fire an
    // interrupt.
-@@ -1071,9 +1151,54 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
+@@ -1071,9 +1157,73 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
    uint32_t frontbuffer_height = reader->ReadAndSwap<uint32_t>();
    reader->AdvanceRead((count - 4) * sizeof(uint32_t));
  
@@ -2514,6 +2854,25 @@ index dcbcbbc..e2d3f99 100644
 +    }
 +  }
 +  const int64_t issue_end = timing ? SwapTimingCapture::Now() : 0;
++  if (perf_hint_enabled) {
++    const int64_t swap_end_ns = rex::graphics::swap_pacing::NowNs();
++    static int64_t last_swap_end_ns = 0;
++    const int64_t pace_sleep_ns = std::max<int64_t>(0, adpf_pace_end - adpf_pace_start);
++    const int64_t frame_span_ns =
++        (last_swap_end_ns > 0 && swap_end_ns > last_swap_end_ns)
++            ? (swap_end_ns - last_swap_end_ns)
++            : 0;
++    // Treat >500 ms gaps (backgrounding, loading stall, or runtime toggle) as a
++    // fresh swap so ADPF does not see an artificial multi-second work spike.
++    const int64_t work_ns =
++        (frame_span_ns > 0 && frame_span_ns <= 500000000LL)
++            ? (frame_span_ns - pace_sleep_ns)
++            : (swap_end_ns - adpf_pace_end);
++    last_swap_end_ns = swap_end_ns;
++    const int64_t target_ns =
++        frame_limit_fps > 0 ? (1000000000LL / int64_t(frame_limit_fps)) : 33333333LL;
++    rex::platform::android_perf_hint::ReportFrame(std::max<int64_t>(1, work_ns), target_ns);
++  }
    ++counter_;
 +  if (timing && swap_timing_capture_.Add(timing_sample, timing_sample - pace_start,
 +                                        issue_end - issue_start)) {
@@ -2538,7 +2897,7 @@ index dcbcbbc..e2d3f99 100644
    return true;
  }
  
-@@ -1092,6 +1217,16 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+@@ -1092,6 +1242,16 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
                                                         uint32_t count) {
    SCOPE_profile_cpu_f("gpu");
  
@@ -2555,7 +2914,7 @@ index dcbcbbc..e2d3f99 100644
    // wait until a register or memory location is a specific value
  
    uint32_t wait_info = reader->ReadAndSwap<uint32_t>();
-@@ -1149,13 +1284,10 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+@@ -1149,13 +1309,10 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
          // (the vsync path that sleeps wait/0x100 ms). Long, frequent
          // sleeps here mean the guest's own frame loop is pacing itself.
          static uint64_t diag_waits = 0;
@@ -2570,7 +2929,7 @@ index dcbcbbc..e2d3f99 100644
          const auto now_log = std::chrono::steady_clock::now();
          if (now_log - diag_last_log >= std::chrono::seconds(1)) {
            const auto elapsed_ms = std::chrono::duration_cast<
-@@ -1167,9 +1299,9 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+@@ -1167,9 +1324,9 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
                diag_waits, elapsed_ms,
                1000.0 * static_cast<double>(diag_waits) /
                    static_cast<double>(elapsed_ms),
@@ -2582,7 +2941,7 @@ index dcbcbbc..e2d3f99 100644
            diag_last_log = now_log;
          }
          PrepareForWait();
-@@ -1177,7 +1309,23 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+@@ -1177,7 +1334,23 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
            // User wants it fast and dangerous.
            rex::thread::MaybeYield();
          } else {
@@ -2606,7 +2965,7 @@ index dcbcbbc..e2d3f99 100644
          }
          rex::thread::SyncMemory();
          ReturnFromWait();
-@@ -1518,8 +1666,25 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
+@@ -1518,8 +1691,25 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
  
        bool major_mode_explicit =
            xenos::IsMajorModeExplicit(vgt_draw_initiator.major_mode, vgt_draw_initiator.prim_type);
@@ -6837,7 +7196,7 @@ index 4e079fd..85ba268 100644
      if (!successful) {
        break;
 diff --git a/src/kernel/xboxkrnl/xboxkrnl_video.cpp b/src/kernel/xboxkrnl/xboxkrnl_video.cpp
-index 0fa60cb..f52cc37 100644
+index 0fa60cb..72052c8 100644
 --- a/src/kernel/xboxkrnl/xboxkrnl_video.cpp
 +++ b/src/kernel/xboxkrnl/xboxkrnl_video.cpp
 @@ -19,6 +19,7 @@
@@ -6848,7 +7207,15 @@ index 0fa60cb..f52cc37 100644
  #include <rex/graphics/video_mode_util.h>
  #include <rex/graphics/xenos.h>
  #include <rex/kernel/xboxkrnl/load_profile.h>
-@@ -63,6 +64,17 @@ void WarnNoGpuEmulation(const char* export_name, std::atomic<bool>& warned) {
+@@ -26,6 +27,7 @@
+ #include <rex/kernel/xboxkrnl/rtl.h>
+ #include <rex/kernel/xboxkrnl/video.h>
+ #include <rex/logging.h>
++#include <rex/platform/android_perf_hint.h>
+ #include <rex/hook.h>
+ #include <rex/types.h>
+ #include <rex/runtime.h>
+@@ -63,6 +65,17 @@ void WarnNoGpuEmulation(const char* export_name, std::atomic<bool>& warned) {
  }
  }  // namespace
  
@@ -6866,10 +7233,13 @@ index 0fa60cb..f52cc37 100644
  namespace rex::kernel::xboxkrnl {
  using namespace rex::system;
  
-@@ -425,6 +437,22 @@ void VdSwap_entry(mapped_void buffer_ptr,      // ptr into primary ringbuffer
+@@ -425,6 +438,25 @@ void VdSwap_entry(mapped_void buffer_ptr,      // ptr into primary ringbuffer
                    mapped_u32 texture_format_ptr, mapped_u32 color_space_ptr, mapped_u32 width,
                    mapped_u32 height) {
    load_profile::NoteSwap();
++  if (rex::platform::android_perf_hint::IsEnabled()) {
++    rex::platform::android_perf_hint::RegisterGuestSwapThread();
++  }
 +  {
 +    // Keep the guest at most guest_max_frames_ahead swaps ahead of the CP, so frames
 +    // do not pile up in the ring buffer (each one is a frame of input latency).

@@ -36,6 +36,7 @@ Values were read from the code at SDK commit `cc5f03d` with the Android patch. `
 
 | Option | File | Default | Android today | Reference | Risk | Restart | Effect and source |
 |---|---|---|---|---|---|---|---|
+| `android_performance_hint` | `fable_2.toml` | `false` | `false` | `false` | `cpu-wait` | no | Reports per-frame CPU work duration to Android ADPF (`APerformanceHintSession`, API 33+, `dlsym`-loaded for `minSdk 31`); single branch when off; thermal/FPS impact measured in T-038 (T-037). |
 | `frame_wait_sleep_us` | `fable_2.toml` | `0` | `100` | `0` | `cpu-wait` | no | Part of the CPU wait fixes with GPU diagnostics off: up to 10.3 FPS on an older Turnip build (`ANDROID_PERFORMANCE.md`). |
 | `game_idle_sleep_us` | `fable_2.toml` | `0` | `100` | `0` | `cpu-wait` | no | Part of the CPU wait fixes with GPU diagnostics off: up to 10.3 FPS on an older Turnip build (`ANDROID_PERFORMANCE.md`). |
 | `gpu_bulk_type0` | `fable_2.toml` | `false` | `true` | `false` | `cpu-wait` | no | Halved CPU time in the GPU command thread (`ANDROID_PERFORMANCE.md`). |

@@ -1615,7 +1615,7 @@ Thin foldables (Z Fold 8 Ultra) and high-clock Snapdragon 8 Elite / Gen 5 phones
 Eliminate driver recompilation on second launch (`VkPipelineCache` + `MESA_SHADER_CACHE_DIR`) and remove remaining first-visit / startup stalls.
 
 ### T-040 · Implement driver-keyed Vulkan pipeline cache persistence in the SDK
-- status: todo
+- status: done
 - priority: P0
 - depends_on: T-006
 - size: M

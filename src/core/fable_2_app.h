@@ -106,6 +106,7 @@ class Fable2App : public rex::ReXApp {
   std::atomic<bool> remote_pad_enabled_{true};
   fable2::remote::ControlServer remote_server_{remote_state_.get(),
                                                &remote_pad_enabled_};
+  std::filesystem::path remote_token_path_;
 #endif  // FABLE2_REMOTE_CONTROL
 
   // Emulate the Xbox 360 Xenos GPU. Two plugins are staged next to the exe:
@@ -423,14 +424,40 @@ class Fable2App : public rex::ReXApp {
     // loaded) rather than here - see plans/hero-dog-texture-readback.md.
 
 #ifdef FABLE2_REMOTE_CONTROL
-    // Start the remote control server (AI input channel; debug-only, no
-    // config knobs - always on with ControlServer::Config defaults: 127.0.0.1:
-    // 8791, no auth). Debug builds only (FABLE2_REMOTE_CONTROL); Release
-    // builds never open the port.
-    if (!remote_server_.Start({})) {
-      REXSYS_WARN(
-          "[fable2-config] remote control server could not start; remote "
-          "input disabled (see logs/)");
+    // Start the remote control server (AI input channel; debug-only).
+    // Require a non-empty auth token by default: honor FABLE2_REMOTE_TOKEN if
+    // provided, otherwise generate a random per-run token and store it in an
+    // owner-only file next to the executable for local tools. Debug builds
+    // only (FABLE2_REMOTE_CONTROL); Release builds never open the port.
+    {
+      fable2::remote::ControlServer::Config remote_cfg{};
+      remote_cfg.host = "127.0.0.1";
+      remote_cfg.port = 8791;
+      remote_cfg.screenshot_dir = exe_dir / "screenshots";
+
+      const char* env_token = std::getenv("FABLE2_REMOTE_TOKEN");
+      if (env_token && env_token[0] != '\0') {
+        remote_cfg.token = env_token;
+      } else {
+        remote_cfg.token = fable2::remote::GenerateAuthToken();
+      }
+
+      const std::filesystem::path token_path = exe_dir / "remote_control.token";
+      if (fable2::remote::WriteOwnerOnlyTokenFile(token_path, remote_cfg.token)) {
+        remote_token_path_ = token_path;
+        REXSYS_INFO("[fable2-config] remote control auth token written to {}",
+                    token_path.string());
+      } else {
+        REXSYS_WARN("[fable2-config] could not write remote control auth token "
+                    "file {}; local tools must supply FABLE2_REMOTE_TOKEN",
+                    token_path.string());
+      }
+
+      if (!remote_server_.Start(std::move(remote_cfg))) {
+        REXSYS_WARN(
+            "[fable2-config] remote control server could not start; remote "
+            "input disabled (see logs/)");
+      }
     }
 
     // The `screenshot` command reads the game's rendered frame from the
@@ -461,6 +488,11 @@ class Fable2App : public rex::ReXApp {
 #ifdef FABLE2_REMOTE_CONTROL
     fable2::stateprobe::stop();
     remote_server_.Stop();
+    if (!remote_token_path_.empty()) {
+      std::error_code ec;
+      std::filesystem::remove(remote_token_path_, ec);
+      remote_token_path_.clear();
+    }
 #endif  // FABLE2_REMOTE_CONTROL
   }
   // Apply the game patches (see src/core/fable2_patches.h) once the SDK has

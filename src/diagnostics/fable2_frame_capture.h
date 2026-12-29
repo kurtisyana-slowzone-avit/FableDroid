@@ -42,7 +42,18 @@
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include <rex/ui/presenter.h>
 
@@ -57,6 +68,156 @@ struct Result {
   int avg_luma = 0;   // 0..255 mean brightness of the captured frame (diag)
   bool looked_black = false;
 };
+
+namespace detail {
+
+inline bool HasParentTraversalSegment(std::string_view raw_path) {
+  size_t i = 0;
+  while (i < raw_path.size()) {
+    while (i < raw_path.size() && (raw_path[i] == '/' || raw_path[i] == '\\')) {
+      ++i;
+    }
+    const size_t start = i;
+    while (i < raw_path.size() && raw_path[i] != '/' && raw_path[i] != '\\') {
+      ++i;
+    }
+    if (i > start && raw_path.substr(start, i - start) == "..") {
+      return true;
+    }
+  }
+  return false;
+}
+
+inline std::filesystem::path StripTrailingEmpty(std::filesystem::path p) {
+  p = p.lexically_normal();
+  while (p.has_filename() && p.filename().empty()) {
+    p = p.parent_path();
+  }
+  return p;
+}
+
+inline bool IsPathStrictlyWithinRoot(const std::filesystem::path& canon_root,
+                                     const std::filesystem::path& canon_target) {
+  const std::filesystem::path root = StripTrailingEmpty(canon_root);
+  const std::filesystem::path target = StripTrailingEmpty(canon_target);
+  auto r_it = root.begin();
+  auto t_it = target.begin();
+  for (; r_it != root.end(); ++r_it, ++t_it) {
+    if (r_it->empty()) continue;
+    if (t_it == target.end() || *r_it != *t_it) return false;
+  }
+  return t_it != target.end() && !t_it->empty();
+}
+
+inline bool PathHasSymlinkComponent(const std::filesystem::path& root,
+                                    const std::filesystem::path& rel_inside_root) {
+  std::error_code ec;
+  std::filesystem::path cur = root;
+  for (const auto& part : rel_inside_root) {
+    if (part.empty() || part == ".") continue;
+    cur /= part;
+    const auto st = std::filesystem::symlink_status(cur, ec);
+    if (!ec && std::filesystem::is_symlink(st)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace detail
+
+// Resolve `requested_utf8_path` against `root_dir`, ensuring the resulting
+// path stays strictly within `root_dir` with no `..` traversal and no symlink
+// components escaping or residing under `root_dir`.
+inline bool ResolveConfinedScreenshotPath(
+    const std::filesystem::path& root_dir,
+    const std::string& requested_utf8_path,
+    std::filesystem::path& resolved_out,
+    std::string& error_out) {
+  if (root_dir.empty()) {
+    error_out = "screenshots root directory is not configured";
+    return false;
+  }
+  if (requested_utf8_path.empty()) {
+    error_out = "screenshot path is empty";
+    return false;
+  }
+  if (requested_utf8_path.find('\0') != std::string::npos) {
+    error_out = "screenshot path contains NUL byte";
+    return false;
+  }
+  if (detail::HasParentTraversalSegment(requested_utf8_path)) {
+    error_out = "screenshot path must not contain '..' traversal";
+    return false;
+  }
+
+  std::error_code ec;
+  const std::filesystem::path canon_root =
+      detail::StripTrailingEmpty(std::filesystem::weakly_canonical(root_dir, ec));
+  if (ec || canon_root.empty()) {
+    error_out = "could not resolve screenshots root directory";
+    return false;
+  }
+
+  const std::filesystem::path req(requested_utf8_path);
+  for (const auto& part : req) {
+    if (part == "..") {
+      error_out = "screenshot path must not contain '..' traversal";
+      return false;
+    }
+  }
+
+  const std::filesystem::path candidate =
+      req.is_absolute() ? req.lexically_normal()
+                        : (canon_root / req).lexically_normal();
+  if (!candidate.has_filename() || candidate.filename() == "." ||
+      candidate.filename() == "..") {
+    error_out = "screenshot path must specify a file name";
+    return false;
+  }
+
+  // Reject any symlink on the candidate leaf itself (including dangling links).
+  {
+    std::error_code link_ec;
+    const auto st = std::filesystem::symlink_status(candidate, link_ec);
+    if (!link_ec && std::filesystem::is_symlink(st)) {
+      error_out = "screenshot path must not be a symlink";
+      return false;
+    }
+  }
+
+  // Verify the candidate is lexically inside canon_root and check every
+  // component below canon_root for symlinks before resolving weakly_canonical.
+  if (detail::IsPathStrictlyWithinRoot(canon_root, candidate)) {
+    const std::filesystem::path rel = candidate.lexically_relative(canon_root);
+    if (detail::PathHasSymlinkComponent(canon_root, rel)) {
+      error_out = "screenshot path must not traverse symlinks";
+      return false;
+    }
+  }
+
+  ec.clear();
+  const std::filesystem::path canon_target =
+      detail::StripTrailingEmpty(std::filesystem::weakly_canonical(candidate, ec));
+  if (ec || canon_target.empty()) {
+    error_out = "could not resolve screenshot path";
+    return false;
+  }
+
+  if (!detail::IsPathStrictlyWithinRoot(canon_root, canon_target)) {
+    error_out = "screenshot path escapes allowed screenshots directory";
+    return false;
+  }
+
+  const std::filesystem::path rel_canon = canon_target.lexically_relative(canon_root);
+  if (rel_canon.empty() || detail::PathHasSymlinkComponent(canon_root, rel_canon)) {
+    error_out = "screenshot path must not traverse symlinks";
+    return false;
+  }
+
+  resolved_out = canon_target;
+  return true;
+}
 
 namespace detail {
 
@@ -125,10 +286,21 @@ inline void PngChunk(std::vector<uint8_t>& out, const char type[4],
   PutBE32(out, crc ^ 0xFFFFFFFFu);
 }
 
-// Encode `w` x `h` 24-bit RGB pixels as a PNG (stored / uncompressed deflate).
-// Parent directories are created. Returns false on write failure.
-inline bool WritePngRgb(const std::string& utf8_path, int w, int h,
-                        const uint8_t* rgb) {
+// Encode `w` x `h` 24-bit RGB pixels as a PNG (stored / uncompressed deflate)
+// inside `allowed_root`. Parent directories inside `allowed_root` are created
+// only after path confinement and symlink checks succeed. Returns false on
+// confinement or write failure.
+inline bool WritePngRgb(const std::string& utf8_path,
+                        const std::filesystem::path& allowed_root,
+                        int w, int h, const uint8_t* rgb,
+                        std::string* error_out = nullptr) {
+  std::filesystem::path resolved;
+  std::string path_err;
+  if (!ResolveConfinedScreenshotPath(allowed_root, utf8_path, resolved, path_err)) {
+    if (error_out) *error_out = std::move(path_err);
+    return false;
+  }
+
   // 1) Filtered scanlines: each row is a filter byte (0 = None) + w*3 bytes.
   std::vector<uint8_t> filt;
   filt.reserve(static_cast<size_t>(h) * (1 + static_cast<size_t>(w) * 3));
@@ -171,16 +343,54 @@ inline bool WritePngRgb(const std::string& utf8_path, int w, int h,
   PngChunk(png, "IDAT", idat.data(), idat.size());
   PngChunk(png, "IEND", nullptr, 0);
 
-  // 4) Write to disk (creating parent directories).
+  // 4) Create parent directories inside allowed_root and re-verify canonical
+  // parent containment before opening the file.
   std::error_code ec;
-  std::filesystem::path out(utf8_path);
-  if (out.has_parent_path())
-    std::filesystem::create_directories(out.parent_path(), ec);
-  std::FILE* f = std::fopen(utf8_path.c_str(), "wb");
-  if (!f) return false;
+  if (resolved.has_parent_path()) {
+    std::filesystem::create_directories(resolved.parent_path(), ec);
+    if (ec) {
+      if (error_out) *error_out = "could not create screenshot directory";
+      return false;
+    }
+  }
+
+  std::filesystem::path verified;
+  if (!ResolveConfinedScreenshotPath(allowed_root, resolved.string(), verified, path_err)) {
+    if (error_out) *error_out = std::move(path_err);
+    return false;
+  }
+
+#ifdef _WIN32
+  const DWORD attrs = ::GetFileAttributesW(verified.c_str());
+  if (attrs != INVALID_FILE_ATTRIBUTES &&
+      (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    if (error_out) *error_out = "screenshot path must not be a symlink";
+    return false;
+  }
+  std::FILE* f = ::_wfopen(verified.c_str(), L"wb");
+  if (!f) {
+    if (error_out) *error_out = "could not open screenshot file for writing";
+    return false;
+  }
+#else
+  const int fd = ::open(verified.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+  if (fd < 0) {
+    if (error_out) *error_out = "could not open screenshot file for writing";
+    return false;
+  }
+  std::FILE* f = ::fdopen(fd, "wb");
+  if (!f) {
+    ::close(fd);
+    if (error_out) *error_out = "could not open screenshot file stream";
+    return false;
+  }
+#endif
   const bool wrote =
       std::fwrite(png.data(), 1, png.size(), f) == png.size();
   std::fclose(f);
+  if (!wrote && error_out) {
+    *error_out = "could not write the PNG file";
+  }
   return wrote;
 }
 
@@ -188,19 +398,26 @@ inline bool WritePngRgb(const std::string& utf8_path, int w, int h,
 
 // Captures the game's currently rendered frame (the guest output, at the
 // guest's native resolution) from `presenter` and writes it as a PNG to
-// `utf8_path` (UTF-8; parent directories are created).
+// `utf8_path` confined within `allowed_root` (UTF-8; parent directories inside
+// `allowed_root` are created).
 //
 // `presenter` is the renderer presenter attached to the game window (either
 // the D3D12 or Vulkan presenter). Pass nullptr to report "no presenter". The
 // call blocks until the GPU readback completes (well under a second).
 inline Result CaptureGuestOutputToPng(rex::ui::Presenter* presenter,
-                                      const std::string& utf8_path) {
+                                      const std::string& utf8_path,
+                                      const std::filesystem::path& allowed_root) {
   Result r;
   auto fail = [&](std::string err) -> Result {
     r.ok = false;
     r.error = std::move(err);
     return r;
   };
+
+  std::filesystem::path resolved;
+  std::string path_err;
+  if (!ResolveConfinedScreenshotPath(allowed_root, utf8_path, resolved, path_err))
+    return fail(std::move(path_err));
 
   if (!presenter)
     return fail("no graphics presenter available (game not running?)");
@@ -225,13 +442,13 @@ inline Result CaptureGuestOutputToPng(rex::ui::Presenter* presenter,
     }
   }
 
-  // 2) Encode + save the PNG.
-  if (!detail::WritePngRgb(utf8_path, w, h, rgb.data()))
-    return fail("could not write the PNG file");
+  // 2) Encode + save the PNG (confined to allowed_root).
+  std::string write_err;
+  if (!detail::WritePngRgb(utf8_path, allowed_root, w, h, rgb.data(), &write_err))
+    return fail(write_err.empty() ? "could not write the PNG file" : std::move(write_err));
 
   std::error_code ec;
-  const std::filesystem::path out(utf8_path);
-  r.bytes = std::filesystem::file_size(out, ec);
+  r.bytes = std::filesystem::file_size(resolved, ec);
 
   // 3) Brightness diagnostic (catch a black/empty capture).
   uint64_t luma_sum = 0;

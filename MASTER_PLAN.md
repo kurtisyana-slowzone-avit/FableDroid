@@ -392,7 +392,7 @@ Renderer work is the bulk of this plan, and all of it currently funnels through 
 ~~~
 
 ### T-005 · One-command cross-platform Android build for Windows, Linux and macOS
-- status: done
+- status: todo
 - priority: P0
 - depends_on: T-002
 - size: M

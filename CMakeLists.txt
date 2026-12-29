@@ -110,7 +110,8 @@ endif()
 # per-configuration variant: rexgpu-xenosd.dll for Debug, rexgpu-xenos.dll
 # for Release). Without it the game runs with no GPU emulation.
 rexglue_setup_target(fable_2 GPU_PLUGINS xenos)
-if(ANDROID)
+if(ANDROID AND TARGET fable_2_recomp)
+    # The target only exists once codegen has run. A clean clone configures again after that.
     # Registration is one enormous one-time startup function. Optimizing its
     # tens of thousands of virtual calls consumes minutes without improving
     # gameplay. Keep all translated guest functions at the Release -O3 level.

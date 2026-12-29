@@ -18,7 +18,9 @@ for line in (build / 'CMakeCache.txt').read_text().splitlines():
         cache[key.split(':', 1)[0]] = value
 ndk = Path(cache.get('CMAKE_ANDROID_NDK') or Path(cache['CMAKE_TOOLCHAIN_FILE']).parents[2])
 toolchain = next((ndk / 'toolchains/llvm/prebuilt').iterdir())
-strip = toolchain / 'bin/llvm-strip'
+strip = shutil.which('llvm-strip', path=toolchain / 'bin')
+if not strip:
+    raise SystemExit(f'llvm-strip not found in {toolchain / "bin"}')
 runtime = project / 'thirdparty/rexglue-sdk/out/linux-arm64'
 sources = [build / 'libmain.so', runtime / 'librexruntime.so',
            runtime / 'librexgpu-xenos.so', runtime / 'libSDL3.so',
@@ -36,5 +38,5 @@ target.mkdir(parents=True, exist_ok=True)
 for source in sources:
     dest = target / source.name
     shutil.copy2(source, dest)
-    subprocess.run([str(strip), '--strip-debug', str(dest)], check=True)
+    subprocess.run([strip, '--strip-debug', str(dest)], check=True)
     print(f'{dest.name}: {dest.stat().st_size / 1048576:.1f} MiB')

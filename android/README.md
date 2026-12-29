@@ -252,17 +252,50 @@ the launcher) and the newest `.log` file from the folder above.
 
 ## Building from source
 
-The build has three parts: the ReXGlue SDK built for Android, the game library built
-for Android, and the Gradle app. A Mac (Apple Silicon) or Linux host works. The
-commands below are what the release was built with on macOS.
+One command builds the APK on Windows, Linux or macOS:
+
+```sh
+python tools/android/build.py
+```
+
+It prints the path of the APK and how long each step took. On Windows, use `py -3` if
+`python` is not on `PATH`.
 
 ### Prerequisites
-- Android SDK with NDK **29.0.14206865**, CMake 3.25+ and Ninja
-- JDK 21
-- Python 3
-- A supported `default.xex` in the project root (codegen reads it at build time)
+- Android SDK with NDK **29.0.14206865**, CMake 3.25+ and Ninja (all available in Android
+  Studio's SDK Manager)
+- JDK 21 (`JAVA_HOME`, or the one bundled with Android Studio)
+- Python 3.9 or newer, and Git
+- A supported `default.xex` in the project root (the game code is generated from it)
+- One of these, to generate the game code:
+  - `clang++` on `PATH`, plus the Windows SDK on Windows, to build the generator for your computer
+  - a connected arm64 Android device with USB debugging allowed. The script runs the generator
+    there and then deletes its working folder, including the copy of `default.xex`
 
-### 1. SDK with the Android patch
+The official `rexglue` release cannot be used for this step. It leaves out the memory barriers
+that ARM needs, which this project's SDK patch adds.
+
+### Options
+| Option | What it does |
+|---|---|
+| `--release` | Builds the release APK (see [Release signing](#release-signing)) |
+| `--clean` | Deletes earlier Android build output first |
+| `--skip-sdk` | Reuses the SDK runtime from the last build |
+| `--jobs N` | Compiles N files at a time. Use a lower number if memory runs out |
+| `--codegen host` or `device` | Chooses where the game code is generated |
+
+On a 16-thread Windows PC with `--jobs 8`, generating the game code on a connected phone, a full
+build takes about 17 minutes plus the submodule download. A repeat build with no changes takes
+12 seconds. The APK from this build was started on a OnePlus 13 (Android 17), both launcher and game.
+
+### Manual steps
+These commands do the same by hand on macOS with Apple Silicon. They compile the SDK twice,
+which the script avoids.
+
+<details>
+<summary>Show the commands</summary>
+
+#### 1. SDK with the Android patch
 The SDK submodule is stock `rexglue-sdk` plus this project's Android changes, kept in
 [`thirdparty/rexglue-sdk-android.patch`](../thirdparty/rexglue-sdk-android.patch)
 (Vulkan backend fixes and performance work, the shader-cache fix, libadrenotools for
@@ -292,7 +325,7 @@ cmake --build out/build/android-arm64
 cd ../..
 ```
 
-### 2. Game library
+#### 2. Game library
 ```sh
 cmake -S . -B out/android-arm64 -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
@@ -307,13 +340,15 @@ cmake --build out/android-arm64 --target fable_2
 The registration code (about 40,000 calls) is split into small functions by
 `android/chunk_registration.py` so it compiles in reasonable time.
 
-### 3. APK
+#### 3. APK
 ```sh
 python3 android/package_native.py      # checks, copies and strips the .so files into jniLibs/
 python3 android/generate_versions.py   # regenerates GameVersions.java from constants/game_versions.json
 cd android
 JAVA_HOME=/path/to/jdk-21 ./gradlew :app:assembleDebug     # or :app:assembleRelease
 ```
+
+</details>
 
 The APK is written to `android/app/build/outputs/apk/<type>/Fable2-Android-<version>-<type>.apk`.
 

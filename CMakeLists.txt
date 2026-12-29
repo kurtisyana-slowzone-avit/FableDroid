@@ -217,7 +217,9 @@ endif()
 
 # Stage a copy of the README + the function-tracing launcher next to the exe
 # so anyone who gets the build folder (without the repo) knows how to run
-# the game and how to capture guest function-call logs.
+# the game and how to capture guest function-call logs. Desktop only: the
+# Android launcher ships in an APK and has no use for .cmd files.
+if(NOT ANDROID)
 add_custom_command(TARGET fable_2 POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
           ${CMAKE_CURRENT_SOURCE_DIR}/README.md
@@ -230,6 +232,7 @@ add_custom_command(TARGET fable_2 POST_BUILD
           $<TARGET_FILE_DIR:fable_2>/run_profiler.cmd
   COMMENT "Staging README.md + fable2-functrace.cmd + run_profiler.cmd next to fable_2.exe"
 )
+endif()
 
 # --- F5 external-Lua runner (src/lua/) -----------------------------------
 # src/core/fable2_f5_lua.h runs an external script (cvar `f5_lua_path`, default
@@ -246,6 +249,10 @@ add_custom_command(TARGET fable_2 POST_BUILD
 # re-copying an edited script. dir.manifest syncing is idempotent: it appends
 # only missing "scripts\\recomp\\<name>" entries (CRLF), leaving other entries
 # untouched.
+#
+# Desktop only: on Android the content root is on the device, so staging here
+# would only write into the source tree.
+if(NOT ANDROID)
 file(GLOB FABLE2_LUA_FILES ${CMAKE_CURRENT_SOURCE_DIR}/src/lua/*.lua)
 add_custom_target(fable_2_lua_staging
   COMMAND ${CMAKE_COMMAND} -E copy_directory
@@ -266,6 +273,7 @@ add_custom_target(fable_2_lua_staging
   COMMENT "Staging src/lua/* -> data/scripts/recomp/ + dir.manifest (content root + exe dir)"
 )
 add_dependencies(fable_2 fable_2_lua_staging)
+endif()
 
 # The remote-control CLI client is a debug-only feature (see the
 # FABLE2_REMOTE_CONTROL gate above), so only stage it for Debug builds.
@@ -367,6 +375,7 @@ if(WIN32 AND CMAKE_RC_COMPILER AND TARGET fable_2)
          "1 ICON \"${CMAKE_CURRENT_SOURCE_DIR}/assets/app-icon.ico\"\n")
     target_sources(fable_2 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/app_icon.rc")
 endif()
+if(NOT ANDROID)
 add_custom_command(TARGET fable_2 POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/app-icon.png"
@@ -374,6 +383,7 @@ add_custom_command(TARGET fable_2 POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/StartWithoutAudio.cmd"
             "$<TARGET_FILE_DIR:fable_2>/StartWithoutAudio.cmd")
+endif()
 
 # --- Vulkan renderer: Stage 2 (source-built plugin, swappable at launch) --
 # The prebuilt plugin above (GPU_PLUGINS xenos) is D3D12-only. The Vulkan

@@ -2,22 +2,69 @@ package org.fable2.recomp;
 
 import android.opengl.*;
 import android.util.Log;
+import java.util.concurrent.Executor;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /** Queries the system GLES driver, before any custom Vulkan driver is loaded. */
 final class GpuDetector {
-    private static String cached;
+    private static final Object PROBE_LOCK = new Object();
+    private static volatile String cached;
+    private static volatile Supplier<String> probeSupplier = GpuDetector::probe;
 
-    static synchronized String renderer() {
-        if (cached != null) return cached;
-        // EGL state is thread-local. Never disturb SDL's or the UI's context.
-        String[] result = { "" };
-        Thread probe = new Thread(() -> result[0] = probe(), "GpuDetect");
-        probe.start();
-        try { probe.join(); }
-        catch (InterruptedException e) { Thread.currentThread().interrupt(); return ""; }
-        cached = result[0];
-        Log.i("FableGpu", "System renderer: " + (cached.isEmpty() ? "unknown" : cached));
+    /** Returns the cached renderer immediately if already probed, or null if not yet probed. */
+    static String cachedRenderer() {
         return cached;
+    }
+
+    /**
+     * Resolves the system GLES renderer asynchronously without blocking the calling thread.
+     * If already cached, invokes callback immediately on the calling thread.
+     */
+    static void rendererAsync(Executor executor, Consumer<String> callback) {
+        String value = cached;
+        if (value != null) {
+            callback.accept(value);
+            return;
+        }
+        executor.execute(() -> callback.accept(renderer()));
+    }
+
+    static String renderer() {
+        String value = cached;
+        if (value != null) return value;
+        synchronized (PROBE_LOCK) {
+            value = cached;
+            if (value != null) return value;
+            // EGL state is thread-local. Never disturb SDL's or the UI's context.
+            Supplier<String> supplier = probeSupplier;
+            String[] result = { "" };
+            Thread probe = new Thread(() -> {
+                String detected = supplier.get();
+                result[0] = detected == null ? "" : detected;
+            }, "GpuDetect");
+            probe.start();
+            try { probe.join(); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); return ""; }
+            cached = result[0];
+            try {
+                Log.i("FableGpu", "System renderer: " + (cached.isEmpty() ? "unknown" : cached));
+            } catch (RuntimeException ignored) {
+                // android.util.Log is stubbed in JVM unit tests.
+            }
+            return cached;
+        }
+    }
+
+    static void setProbeForTest(Supplier<String> supplier) {
+        synchronized (PROBE_LOCK) {
+            cached = null;
+            probeSupplier = supplier != null ? supplier : GpuDetector::probe;
+        }
+    }
+
+    static void resetForTest() {
+        setProbeForTest(null);
     }
 
     private static String probe() {

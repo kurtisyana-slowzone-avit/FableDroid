@@ -29,6 +29,8 @@ printed either way, so shell-driven loops can parse it).
 
 import argparse
 import json
+import os
+from pathlib import Path
 import socket
 import sys
 
@@ -55,6 +57,30 @@ def exchange(sock: socket.socket, request: dict) -> dict:
             raise ConnectionError("server closed the connection")
         buf += chunk
     return json.loads(buf.decode("utf-8").strip())
+
+
+def resolve_token(token: str, token_file: str) -> str:
+    """Resolve auth token from CLI arg, --token-file, env var, or local token file."""
+    if token:
+        return token
+    if token_file:
+        return Path(token_file).read_text(encoding="utf-8").strip()
+    env_token = os.environ.get("FABLE2_REMOTE_TOKEN", "").strip()
+    if env_token:
+        return env_token
+    candidates = (
+        Path.cwd() / "remote_control.token",
+        Path(__file__).resolve().parent / "remote_control.token",
+    )
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                value = candidate.read_text(encoding="utf-8").strip()
+                if value:
+                    return value
+        except OSError:
+            continue
+    return ""
 
 
 def run(host: str, port: int, token: str, request: dict) -> int:
@@ -98,7 +124,10 @@ def main() -> int:
                     "control server (JSON-lines over localhost TCP).")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8791)
-    p.add_argument("--token", default="", help="shared token (if configured)")
+    p.add_argument("--token", default="",
+                   help="shared auth token (overrides --token-file and FABLE2_REMOTE_TOKEN)")
+    p.add_argument("--token-file", default="",
+                   help="path to owner-only token file (default: auto-detect remote_control.token)")
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("ping", help="liveness probe")
@@ -143,7 +172,8 @@ def main() -> int:
                         help="save the current game frame as a PNG (reads the "
                              "renderer's guest output, so it works even when "
                              "other windows cover the game)")
-    sp.add_argument("path", help="output PNG path (parent dirs are created)")
+    sp.add_argument("path",
+                    help="output PNG path relative to the server's screenshots directory")
 
     sp = sub.add_parser("cvar", help="get or set a cvar by name")
     sp.add_argument("name")
@@ -204,7 +234,13 @@ def main() -> int:
     else:  # pragma: no cover
         p.error(f"unknown command {args.command}")
 
-    return run(args.host, args.port, args.token, req)
+    try:
+        token = resolve_token(args.token, args.token_file)
+    except OSError as e:
+        print(json.dumps({"ok": False, "error": f"could not read token file: {e}"}))
+        return 1
+
+    return run(args.host, args.port, token, req)
 
 
 if __name__ == "__main__":

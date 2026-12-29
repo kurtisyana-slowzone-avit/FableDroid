@@ -52,6 +52,12 @@
 // the SDK's own windows.h includes never pull in the conflicting winsock.h.
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <aclapi.h>
+#include <bcrypt.h>
 using sock_t = SOCKET;
 constexpr sock_t kSockInvalid = INVALID_SOCKET;
 inline void CloseSock(sock_t s) {
@@ -59,8 +65,11 @@ inline void CloseSock(sock_t s) {
 }
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 using sock_t = int;
 constexpr sock_t kSockInvalid = -1;
@@ -71,18 +80,23 @@ inline void CloseSock(sock_t s) {
 
 #if defined(_WIN32) && (defined(_MSC_VER) || defined(__clang__))
 #pragma comment(lib, "Ws2_32.lib")
+#pragma comment(lib, "Advapi32.lib")
+#pragma comment(lib, "Bcrypt.lib")
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <format>
 #include <functional>
 #include <mutex>
+#include <random>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -114,19 +128,16 @@ namespace fable2::remote {
 namespace json_min {
 
 struct Value {
+  struct Member;
   enum class Type { Null, Bool, Number, String, Array, Object };
   Type type = Type::Null;
   bool boolean = false;
   double number = 0.0;
   std::string str;
   std::vector<Value> arr;
-  std::vector<std::pair<std::string, Value>> obj;
+  std::vector<Member> obj;
 
-  const Value* Find(std::string_view key) const {
-    for (const auto& kv : obj)
-      if (kv.first == key) return &kv.second;
-    return nullptr;
-  }
+  const Value* Find(std::string_view key) const;
   const std::string* FindStr(std::string_view key) const {
     const Value* v = Find(key);
     return (v && v->type == Type::String) ? &v->str : nullptr;
@@ -153,6 +164,17 @@ struct Value {
     return def;
   }
 };
+
+struct Value::Member {
+  std::string first;
+  Value second;
+};
+
+inline const Value* Value::Find(std::string_view key) const {
+  for (const auto& kv : obj)
+    if (kv.first == key) return &kv.second;
+  return nullptr;
+}
 
 class Parser {
  public:
@@ -575,15 +597,239 @@ inline InputSnapshot ResolveTimeline(const Timeline& tl,
 }
 
 //=============================================================================
+// Security helpers (token auth, owner-only token file, log redaction, cvars)
+//=============================================================================
+
+inline bool ConstantTimeEquals(std::string_view a, std::string_view b) {
+  const size_t max_len = (std::max)(a.size(), b.size());
+  volatile uint8_t diff = (a.size() == b.size()) ? 0 : 1;
+  for (size_t i = 0; i < max_len; ++i) {
+    const uint8_t ca = i < a.size() ? static_cast<uint8_t>(a[i]) : 0;
+    const uint8_t cb = i < b.size() ? static_cast<uint8_t>(b[i]) : 0;
+    diff = static_cast<uint8_t>(diff | (ca ^ cb));
+  }
+  return diff == 0;
+}
+
+inline std::string GenerateAuthToken() {
+  std::array<uint8_t, 32> bytes{};
+  bool filled = false;
+#ifdef _WIN32
+  filled = (::BCryptGenRandom(nullptr, bytes.data(),
+                              static_cast<ULONG>(bytes.size()),
+                              BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0);
+#else
+  const int fd = ::open("/dev/urandom", O_RDONLY);
+  if (fd >= 0) {
+    size_t got = 0;
+    while (got < bytes.size()) {
+      const ssize_t n = ::read(fd, bytes.data() + got, bytes.size() - got);
+      if (n <= 0) break;
+      got += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    filled = (got == bytes.size());
+  }
+#endif
+  if (!filled) {
+    std::random_device rd;
+    for (size_t i = 0; i < bytes.size(); ++i) {
+      bytes[i] = static_cast<uint8_t>(rd() & 0xFFu);
+    }
+  }
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string token;
+  token.reserve(bytes.size() * 2);
+  for (uint8_t b : bytes) {
+    token.push_back(kHex[(b >> 4) & 0x0Fu]);
+    token.push_back(kHex[b & 0x0Fu]);
+  }
+  return token;
+}
+
+// Writes `token` to `path` with owner-only permissions (0600 on POSIX,
+// protected user-only DACL on Windows). Refuses to follow existing symlinks.
+inline bool WriteOwnerOnlyTokenFile(const std::filesystem::path& path,
+                                    std::string_view token) {
+  if (path.empty() || token.empty()) return false;
+  std::error_code ec;
+  if (path.has_parent_path()) {
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) return false;
+  }
+  const std::string payload = std::string(token) + "\n";
+#ifdef _WIN32
+  const DWORD attrs = ::GetFileAttributesW(path.c_str());
+  if (attrs != INVALID_FILE_ATTRIBUTES &&
+      (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    return false;
+  }
+  HANDLE proc_token = nullptr;
+  if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &proc_token)) {
+    return false;
+  }
+  DWORD len = 0;
+  ::GetTokenInformation(proc_token, TokenUser, nullptr, 0, &len);
+  std::vector<uint8_t> user_buf(len);
+  const bool got_user =
+      len > 0 && ::GetTokenInformation(proc_token, TokenUser, user_buf.data(),
+                                       len, &len);
+  ::CloseHandle(proc_token);
+  if (!got_user) return false;
+
+  auto* token_user = reinterpret_cast<TOKEN_USER*>(user_buf.data());
+  EXPLICIT_ACCESSW ea{};
+  ea.grfAccessPermissions = GENERIC_READ | GENERIC_WRITE;
+  ea.grfAccessMode = SET_ACCESS;
+  ea.grfInheritance = NO_INHERITANCE;
+  ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+  ea.Trustee.TrusteeType = TRUSTEE_IS_USER;
+  ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(token_user->User.Sid);
+
+  PACL dacl = nullptr;
+  if (::SetEntriesInAclW(1, &ea, nullptr, &dacl) != ERROR_SUCCESS) {
+    return false;
+  }
+  SECURITY_DESCRIPTOR sd{};
+  const bool sd_ok =
+      ::InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) &&
+      ::SetSecurityDescriptorDacl(&sd, TRUE, dacl, FALSE) &&
+      ::SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED);
+  if (!sd_ok) {
+    ::LocalFree(dacl);
+    return false;
+  }
+  SECURITY_ATTRIBUTES sa{};
+  sa.nLength = sizeof(sa);
+  sa.lpSecurityDescriptor = &sd;
+  sa.bInheritHandle = FALSE;
+
+  HANDLE h = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, &sa, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+  ::LocalFree(dacl);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  DWORD written = 0;
+  const BOOL ok = ::WriteFile(h, payload.data(),
+                              static_cast<DWORD>(payload.size()), &written,
+                              nullptr);
+  ::CloseHandle(h);
+  return ok && written == payload.size();
+#else
+  {
+    std::error_code st_ec;
+    const auto st = std::filesystem::symlink_status(path, st_ec);
+    if (!st_ec && std::filesystem::is_symlink(st)) {
+      return false;
+    }
+  }
+  const int fd =
+      ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+  if (fd < 0) return false;
+  if (::fchmod(fd, 0600) != 0) {
+    ::close(fd);
+    return false;
+  }
+  size_t off = 0;
+  while (off < payload.size()) {
+    const ssize_t n = ::write(fd, payload.data() + off, payload.size() - off);
+    if (n <= 0) {
+      ::close(fd);
+      return false;
+    }
+    off += static_cast<size_t>(n);
+  }
+  return ::close(fd) == 0;
+#endif
+}
+
+// Explicit allowlist of safe debug/input/rendering cvars accessible via the
+// remote `cvar` command. Path/script/security-bypass cvars such as
+// `f5_lua_path` and `skipHash` are deliberately excluded.
+inline bool IsAllowedRemoteCvar(std::string_view name) {
+  static constexpr std::string_view kAllowedRemoteCvars[] = {
+      "mouse_look",
+      "mouse_look_scale",
+      "mouse_unlock_key",
+      "keyboard_gamepad_map",
+      "fable2_alloc_watch",
+      "fable2_disable_msaa",
+      "game_idle_sleep_us",
+      "frame_wait_sleep_us",
+      "vsync",
+      "readback_memexport",
+      "vulkan_shared_memory_upload_first",
+      "execute_unclipped_draw_vs_on_cpu",
+      "rt_transfer_skip_mask",
+      "depth_bias_shader_units",
+      "user_language",
+  };
+  for (std::string_view allowed : kAllowedRemoteCvars) {
+    if (name == allowed) return true;
+  }
+  return false;
+}
+
+inline std::string FormatCommandForAuditLog(std::string_view line,
+                                            const json_min::Value* parsed) {
+  if (parsed && parsed->type == json_min::Value::Type::Object) {
+    const std::string* cmd = parsed->FindStr("cmd");
+    const bool is_auth = (cmd && *cmd == "auth");
+    const bool has_token = (parsed->Find("token") != nullptr);
+    if (is_auth || has_token) {
+      std::string out = "{";
+      bool first = true;
+      for (const auto& kv : parsed->obj) {
+        if (!first) out += ",";
+        first = false;
+        out += "\"" + json_min::JEsc(kv.first) + "\":";
+        if (kv.first == "token") {
+          out += "\"[REDACTED]\"";
+        } else if (kv.second.type == json_min::Value::Type::String) {
+          out += "\"" + json_min::JEsc(kv.second.str) + "\"";
+        } else if (kv.second.type == json_min::Value::Type::Number) {
+          out += std::format("{}", kv.second.number);
+        } else if (kv.second.type == json_min::Value::Type::Bool) {
+          out += kv.second.boolean ? "true" : "false";
+        } else if (kv.second.type == json_min::Value::Type::Null) {
+          out += "null";
+        } else {
+          out += "\"[REDACTED]\"";
+        }
+      }
+      out += "}";
+      if (out.size() > 512) out = out.substr(0, 512) + "...";
+      return out;
+    }
+  } else {
+    // Malformed JSON may still carry a secret token; avoid logging it raw.
+    std::string lower;
+    lower.reserve(line.size());
+    for (char c : line) {
+      lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    if (lower.find("\"token\"") != std::string::npos ||
+        lower.find("\"auth\"") != std::string::npos) {
+      return R"({"cmd":"auth","token":"[REDACTED]"})";
+    }
+  }
+
+  std::string shown(line);
+  if (shown.size() > 512) shown = shown.substr(0, 512) + "...";
+  return shown;
+}
+
+//=============================================================================
 // Server
 //=============================================================================
 
 class ControlServer {
  public:
   struct Config {
-    std::string host = "127.0.0.1";  // "0.0.0.0" = all interfaces
+    std::string host = "127.0.0.1";  // IPv4 address or "localhost"
     int32_t port = 8791;
-    std::string token;  // empty = no auth required
+    std::string token;  // required unless allow_insecure_unauthenticated is true
+    bool allow_insecure_unauthenticated = false;
+    std::filesystem::path screenshot_dir;  // root dir for screenshot outputs
   };
 
   explicit ControlServer(InputStateStore* state, std::atomic<bool>* pad_enabled)
@@ -597,6 +843,13 @@ class ControlServer {
   bool Start(Config cfg) {
     if (running_.exchange(true)) return true;  // already started
     cfg_ = std::move(cfg);
+    if (cfg_.screenshot_dir.empty()) {
+      std::error_code ec;
+      const auto cwd = std::filesystem::current_path(ec);
+      if (!ec && !cwd.empty()) {
+        cfg_.screenshot_dir = cwd / "screenshots";
+      }
+    }
 #ifdef _WIN32
     static std::once_flag wsa_once;
     std::call_once(wsa_once, [] {
@@ -607,18 +860,29 @@ class ControlServer {
       }
     });
 #endif
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    uint32_t ip = INADDR_ANY;
-    if (cfg_.host != "0.0.0.0") {
-      uint32_t parsed = 0;
-      if (inet_pton(AF_INET, cfg_.host.c_str(), &parsed) != 1) {
-        REXSYS_WARN("[remote] invalid host '{}'; using 0.0.0.0", cfg_.host);
-      } else {
-        ip = parsed;
+    std::string bind_host = cfg_.host;
+    {
+      std::string lower;
+      lower.reserve(bind_host.size());
+      for (char c : bind_host) {
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+      }
+      if (lower == "localhost") {
+        bind_host = "127.0.0.1";
       }
     }
-    addr.sin_addr.s_addr = ip;
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    uint32_t parsed_ip = 0;
+    if (bind_host.empty() ||
+        inet_pton(AF_INET, bind_host.c_str(), &parsed_ip) != 1) {
+      running_ = false;
+      REXSYS_ERROR("[remote] invalid bind host '{}'; refusing to start",
+                   cfg_.host);
+      return false;
+    }
+    addr.sin_addr.s_addr = parsed_ip;
 
     sock_t listen = kSockInvalid;
     for (int attempt = 0; attempt < 10 && listen == kSockInvalid; ++attempt) {
@@ -635,14 +899,26 @@ class ControlServer {
     }
     if (listen == kSockInvalid) {
       running_ = false;
-      REXSYS_ERROR("[remote] could not bind TCP server to {}:{}-{}", cfg_.host,
+      REXSYS_ERROR("[remote] could not bind TCP server to {}:{}-{}", bind_host,
                    cfg_.port, cfg_.port + 9);
       return false;
+    }
+    {
+      sockaddr_in bound{};
+      socklen_t bound_len = sizeof(bound);
+      char ip_buf[INET_ADDRSTRLEN]{};
+      if (::getsockname(listen, reinterpret_cast<sockaddr*>(&bound),
+                        &bound_len) == 0 &&
+          ::inet_ntop(AF_INET, &bound.sin_addr, ip_buf, sizeof(ip_buf)) != nullptr) {
+        bound_address_ = ip_buf;
+      } else {
+        bound_address_ = bind_host;
+      }
     }
     listen_ = listen;
     conn_thread_ = std::thread(&ControlServer::ThreadConn, this);
     timer_thread_ = std::thread(&ControlServer::ThreadTimer, this);
-    REXSYS_INFO("[remote] control server listening on {}:{}", cfg_.host,
+    REXSYS_INFO("[remote] control server listening on {}:{}", bound_address_,
                 port_.load());
     return true;
   }
@@ -657,6 +933,7 @@ class ControlServer {
     CloseSock(listen);
     if (timer_thread_.joinable()) timer_thread_.join();
     if (conn_thread_.joinable()) conn_thread_.join();
+    bound_address_.clear();
 #ifdef _WIN32
     // No WSACleanup: the process is shutting down.
 #endif
@@ -664,6 +941,7 @@ class ControlServer {
 
   bool Running() const { return running_.load(); }
   int32_t BoundPort() const { return port_; }
+  std::string BoundAddress() const { return bound_address_; }
 
   // The renderer presenter (rex::ui::Presenter), queried at command time (so
   // this can be set before the window/presenter exists). nullptr = unavailable.
@@ -777,7 +1055,7 @@ class ControlServer {
     ::setsockopt(client, IPPROTO_TCP, TCP_NODELAY,
                  reinterpret_cast<const char*>(&on), sizeof(on));
 
-    bool authed = cfg_.token.empty();
+    bool authed = cfg_.token.empty() && cfg_.allow_insecure_unauthenticated;
     std::string buf;
     buf.reserve(4096);
     char tmp[8192];
@@ -828,24 +1106,30 @@ class ControlServer {
   //--- Command dispatch ------------------------------------------------------
 
   std::string HandleCommand(const std::string& line, bool& authed) {
-    // Audit log: which message happened when (truncated for log hygiene).
-    std::string shown = line;
-    if (shown.size() > 512) shown = shown.substr(0, 512) + "...";
-    REXSYS_INFO("[remote] {}", shown);
-
     json_min::Value v;
-    if (!json_min::Parse(line, v)) return Err("malformed JSON");
+    const bool parsed_ok = json_min::Parse(line, v);
+
+    // Audit log: redact auth/token payloads before logging (truncated for log hygiene).
+    REXSYS_INFO("[remote] {}",
+                FormatCommandForAuditLog(line, parsed_ok ? &v : nullptr));
+
+    if (!parsed_ok) return Err("malformed JSON");
     if (v.type != json_min::Value::Type::Object)
       return Err("expected a JSON object");
 
     const std::string* cmd_str = v.FindStr("cmd");
     const std::string cmd = cmd_str ? *cmd_str : "";
 
-    if (!authed && !cfg_.token.empty()) {
+    if (cfg_.token.empty() && !cfg_.allow_insecure_unauthenticated) {
+      REXSYS_WARN("[remote] rejecting command because no auth token is configured");
+      return Err("authentication token not configured");
+    }
+
+    if (!authed) {
       if (cmd != "auth")
         return Err(R"(auth required: send {"cmd":"auth","token":"..."})");
       const std::string* tok = v.FindStr("token");
-      if (!tok || *tok != cfg_.token) {
+      if (!tok || !ConstantTimeEquals(*tok, cfg_.token)) {
         REXSYS_WARN("[remote] auth failed");
         return Err("bad token");
       }
@@ -858,6 +1142,13 @@ class ControlServer {
     }
 
     if (cmd == "auth") {
+      if (!cfg_.token.empty()) {
+        const std::string* tok = v.FindStr("token");
+        if (!tok || !ConstantTimeEquals(*tok, cfg_.token)) {
+          REXSYS_WARN("[remote] auth failed");
+          return Err("bad token");
+        }
+      }
       authed = true;
       return Ok(IdEcho(v));
     }
@@ -1142,7 +1433,7 @@ class ControlServer {
 
   // "game_state" -> the current boot/menu state (see fable2_state_probe.h):
   // PreMainMenu, PressAScreen, MainMenuMovie, MainMenu, or Unknown (?).
-  std::string HandleGameState(const json_min::Value& v) {
+  std::string HandleGameState(const json_min::Value& /*v*/) {
     const int st = fable2::stateprobe::CurrentState();
     return std::format(
         R"({{"ok":true,"state":{{"code":{},"name":"{}","front_end":"{}"}}}})",
@@ -1161,27 +1452,39 @@ class ControlServer {
     if (!path || path->empty())
       return Err("'path' required (where to save the PNG)");
 
+    std::filesystem::path resolved_path;
+    std::string path_err;
+    if (!fable2::framecapture::ResolveConfinedScreenshotPath(
+            cfg_.screenshot_dir, *path, resolved_path, path_err)) {
+      REXSYS_WARN("[remote] screenshot rejected: {}", path_err);
+      return Err(path_err);
+    }
+
     // Read the game's rendered frame straight from the renderer's GPU output
     // (isolated from other windows, backend-agnostic, reliable on headless
     // displays - see fable2_frame_capture.h).
     rex::ui::Presenter* presenter =
         presenter_provider_ ? presenter_provider_() : nullptr;
     const fable2::framecapture::Result r =
-        fable2::framecapture::CaptureGuestOutputToPng(presenter, *path);
+        fable2::framecapture::CaptureGuestOutputToPng(presenter, *path,
+                                                      cfg_.screenshot_dir);
     if (!r.ok) {
       REXSYS_WARN("[remote] screenshot failed: {}", r.error);
       return Err(r.error);
     }
+    const std::string saved_path = resolved_path.string();
     REXSYS_INFO("[remote] screenshot saved {}x{} PNG to {} ({} bytes, avg_luma={})",
-                r.width, r.height, *path, r.bytes, r.avg_luma);
+                r.width, r.height, saved_path, r.bytes, r.avg_luma);
     return std::format(
         R"({{"ok":true,"path":"{}","width":{},"height":{},"bytes":{},"avg_luma":{}{}}})",
-        json_min::JEsc(*path), r.width, r.height, r.bytes, r.avg_luma, IdEcho(v));
+        json_min::JEsc(saved_path), r.width, r.height, r.bytes, r.avg_luma, IdEcho(v));
   }
 
   std::string HandleCvar(const json_min::Value& v) {
     const std::string* name = v.FindStr("name");
     if (!name || name->empty()) return Err("'name' required");
+    if (!IsAllowedRemoteCvar(*name))
+      return Err(std::format("cvar '{}' is not allowed over remote control", *name));
     if (!FindRegisteredCvar(*name))
       return Err(std::format("unknown cvar '{}'", *name));
     const std::string* want = v.FindStr("value");
@@ -1206,6 +1509,7 @@ class ControlServer {
 
   std::atomic<bool> running_{false};
   std::atomic<int32_t> port_{0};
+  std::string bound_address_;
   sock_t listen_ = kSockInvalid;
   std::atomic<int64_t> client_socket_{static_cast<int64_t>(kSockInvalid)};
 

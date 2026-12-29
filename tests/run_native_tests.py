@@ -113,6 +113,15 @@ def native_tests(sdk: Path) -> list[tuple[str, list[str]]]:
                 [f'-DFABLE2_BUILD_PROFILE="{profile}"', str(NATIVE / "test_xex_verify.cpp")],
             )
         )
+    remote_args = [
+        f"-I{NATIVE / 'remote_control_stubs'}",
+        f"-I{ROOT / 'src' / 'diagnostics'}",
+        f"-I{ROOT / 'src' / 'input'}",
+        str(NATIVE / "test_remote_control_server.cpp"),
+    ]
+    if os.name != "nt":
+        remote_args.append("-pthread")
+    tests.append(("remote-control-server", remote_args))
     return tests
 
 

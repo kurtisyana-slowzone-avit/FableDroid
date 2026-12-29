@@ -284,7 +284,9 @@ that ARM needs, which this project's SDK patch adds.
 | `--jobs N` | Compiles N files at a time. Use a lower number if memory runs out |
 | `--codegen host` or `device` | Chooses where the game code is generated |
 
-On a 16-thread Windows PC with `--jobs 8`, a repeat build with no changes takes 12 seconds.
+On a 16-thread Windows PC with `--jobs 8`, generating the game code on a connected phone, a full
+build takes about 17 minutes plus the submodule download. A repeat build with no changes takes
+12 seconds. The APK from this build was started on a OnePlus 13 (Android 17), both launcher and game.
 
 ### Manual steps
 These commands do the same by hand on macOS with Apple Silicon. They compile the SDK twice,

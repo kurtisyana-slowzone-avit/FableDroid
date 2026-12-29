@@ -412,7 +412,8 @@ def build(args: argparse.Namespace) -> None:
         run("version table", [sys.executable, ROOT / "android/generate_versions.py"])
         clear_read_only_folders(ROOT / "android/app/build")
         gradlew = ROOT / "android" / ("gradlew.bat" if WINDOWS else "gradlew")
-        run("Gradle", [gradlew, f":app:assemble{kind.capitalize()}"], ROOT / "android", env)
+        # Gradle's default of 512 MB is not enough to package the game libraries from scratch.
+        run("Gradle", [gradlew, "-Dorg.gradle.jvmargs=-Xmx2g", f":app:assemble{kind.capitalize()}"], ROOT / "android", env)
 
     if not args.skip_sdk:
         timer.stage("Sources and patch", sources)

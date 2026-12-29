@@ -17,6 +17,7 @@ import java.io.*;
 import java.nio.channels.FileChannel;
 import java.security.MessageDigest;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
@@ -31,7 +32,8 @@ public final class LauncherActivity extends Activity {
     private LinearLayout settingsColumn, welcome, overridesBox;
     private TextView profileLabel, overridesText;
     private volatile boolean cancelImport, importing;
-    private boolean hashing;
+    private boolean hashing, launching, lastKnownReady;
+    private final AtomicLong refreshGeneration = new AtomicLong();
 
     private File root() { return getExternalFilesDir(null); }
 
@@ -40,15 +42,23 @@ public final class LauncherActivity extends Activity {
         settings = new Settings(this);
         getWindow().setStatusBarColor(Ui.BACKGROUND);
         getWindow().setNavigationBarColor(Ui.BACKGROUND);
-        new Thread(() -> {
+        LauncherIo.executor().execute(() -> {
             try {
                 Settings.installBundledDriver(this);
-                if (BuildConfig.DEBUG && getIntent().getBooleanExtra("benchmark", false))
-                    runOnUiThread(() -> { if (!isFinishing() && !isDestroyed() && gameReady())
-                        startActivity(new Intent(this, GameActivity.class).putExtra("benchmark", true)); });
+                boolean benchmark = BuildConfig.DEBUG && getIntent().getBooleanExtra("benchmark", false);
+                if (benchmark && gameReady(root())) {
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed())
+                            startActivity(new Intent(this, GameActivity.class).putExtra("benchmark", true));
+                    });
+                }
             }
-            catch (IOException error) { runOnUiThread(() -> toast("GPU driver install failed: " + error.getMessage())); }
-        }, "DriverInstall").start();
+            catch (IOException error) {
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) toast("GPU driver install failed: " + error.getMessage());
+                });
+            }
+        });
         build();
         refresh();
     }
@@ -79,7 +89,7 @@ public final class LauncherActivity extends Activity {
         left.addView(subtitle, Ui.fill(this, 2));
 
         LinearLayout statusCard = Ui.card(this);
-        status = Ui.text(this, "", 15, Ui.IVORY, false);
+        status = Ui.text(this, "Checking game files\u2026", 15, Ui.IVORY, false);
         version = Ui.text(this, "", 13, Ui.MUTED, false);
         version.setPadding(0, Ui.dp(this, 4), 0, 0);
         diagnosticWarning = Ui.text(this, "", 13, Ui.WARN, false);
@@ -96,6 +106,7 @@ public final class LauncherActivity extends Activity {
         left.addView(statusCard, Ui.fill(this, 14));
 
         playButton = Ui.primary(this, "Play");
+        playButton.setEnabled(false);
         playButton.setOnClickListener(v -> play());
         left.addView(playButton, Ui.fill(this, 12));
         left.addView(Ui.row(this, "Skip intro videos",
@@ -164,7 +175,10 @@ public final class LauncherActivity extends Activity {
                 + "Compatibility: reference renderer settings for tracking down graphics glitches; ignores resolution scale, FXAA and fine foliage, and may be slower.",
             Ui.segmented(this, new String[] { "Auto", "Compatibility" }, settings.mode().ordinal(),
                 i -> { settings.setMode(modes[i]); updateProfileLabel(); })));
-        profileLabel = Ui.text(this, "", 13, Ui.MUTED, false);
+        String cachedRenderer = GpuDetector.cachedRenderer();
+        profileLabel = Ui.text(this, cachedRenderer != null
+            ? "Profile in use: " + settings.profileId(cachedRenderer)
+            : "Profile in use: Detecting GPU\u2026", 13, Ui.MUTED, false);
         graphics.addView(profileLabel);
         int scale = settings.resolutionScale();
         graphics.addView(Ui.row(this, "Resolution scale",
@@ -194,13 +208,19 @@ public final class LauncherActivity extends Activity {
         overridesBox.addView(overridesText);
         LinearLayout overrideButtons = new LinearLayout(this);
         Button clearOverrides = Ui.secondary(this, "Clear overrides");
-        clearOverrides.setOnClickListener(v -> {
-            toast(Settings.clearOverrides(root())
-                ? "Overrides cleared. The original values come back the next time you tap Play."
-                : "Could not delete " + ConfigOverrides.FILE_NAME);
-            updateOverrides();
-            playButton.requestFocus();
-        });
+        clearOverrides.setOnClickListener(v -> LauncherIo.executor().execute(() -> {
+            File r = root();
+            boolean cleared = r != null && Settings.clearOverrides(r);
+            String summary = r == null ? null : settings.overridesSummary(r);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                toast(cleared
+                    ? "Overrides cleared. The original values come back the next time you tap Play."
+                    : "Could not delete " + ConfigOverrides.FILE_NAME);
+                applyOverrides(summary);
+                playButton.requestFocus();
+            });
+        }));
         overrideButtons.addView(clearOverrides);
         overridesBox.addView(overrideButtons, Ui.fill(this, 8));
         overridesBox.setVisibility(View.GONE);
@@ -271,33 +291,70 @@ public final class LauncherActivity extends Activity {
         return column;
     }
 
-    private boolean gameReady() {
-        File r = root();
+    private static boolean gameReady(File r) {
         return r != null && new File(r, "default.xex").isFile() && new File(r, "data").isDirectory()
             && new File(r, ".import-complete").isFile();
     }
 
-    private void updateProfileLabel() { profileLabel.setText("Profile in use: " + settings.profileId()); }
+    private void updateProfileLabel() {
+        GpuDetector.rendererAsync(LauncherIo.executor(), renderer -> runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            profileLabel.setText("Profile in use: " + settings.profileId(renderer));
+        }));
+    }
 
-    private void updateOverrides() {
-        File r = root();
-        String summary = r == null ? null : settings.overridesSummary(r);
+    private void applyOverrides(String summary) {
         overridesBox.setVisibility(summary == null ? View.GONE : View.VISIBLE);
         if (summary != null) overridesText.setText(summary);
     }
 
+    private static final class RefreshSnapshot {
+        final String profileId;
+        final String overridesSummary;
+        final String diagnosticWarning;
+        final boolean ready;
+        final String xexHash;
+
+        RefreshSnapshot(String profileId, String overridesSummary, String diagnosticWarning,
+                boolean ready, String xexHash) {
+            this.profileId = profileId;
+            this.overridesSummary = overridesSummary;
+            this.diagnosticWarning = diagnosticWarning;
+            this.ready = ready;
+            this.xexHash = xexHash;
+        }
+    }
+
     private void refresh() {
         // The driver can change in DriverActivity and testers push overrides with adb, so both update on resume.
-        updateProfileLabel();
-        updateOverrides();
-        updateDiagnosticsWarning();
-        boolean ready = gameReady();
-        playButton.setEnabled(ready);
+        final long gen = refreshGeneration.incrementAndGet();
+        LauncherIo.executor().execute(() -> {
+            File r = root();
+            String renderer = GpuDetector.renderer();
+            String profileId = settings.profileId(renderer);
+            String overridesSummary = r == null ? null : settings.overridesSummary(r);
+            String warning = computeDiagnosticsWarning(r);
+            boolean ready = gameReady(r);
+            String hash = getSharedPreferences(Settings.PREFS, MODE_PRIVATE).getString("xex_hash", "");
+            RefreshSnapshot snapshot = new RefreshSnapshot(profileId, overridesSummary, warning, ready, hash);
+            runOnUiThread(() -> applyRefresh(gen, snapshot));
+        });
+    }
+
+    private void applyRefresh(long gen, RefreshSnapshot snapshot) {
+        if (isFinishing() || isDestroyed() || gen != refreshGeneration.get() || importing) return;
+        lastKnownReady = snapshot.ready;
+        profileLabel.setText("Profile in use: " + snapshot.profileId);
+        applyOverrides(snapshot.overridesSummary);
+        diagnosticWarning.setVisibility(snapshot.diagnosticWarning == null ? View.GONE : View.VISIBLE);
+        if (snapshot.diagnosticWarning != null) diagnosticWarning.setText(snapshot.diagnosticWarning);
+        boolean ready = snapshot.ready;
+        playButton.setEnabled(ready && !launching);
         welcome.setVisibility(ready ? View.GONE : View.VISIBLE);
         isoButton.setText(ready ? "Reinstall ISO" : "Select game ISO");
         status.setText(ready ? "Game installed and ready." : "Game not installed yet.");
         status.setTextColor(ready ? Ui.GOOD : Ui.IVORY);
-        String hash = getSharedPreferences(Settings.PREFS, MODE_PRIVATE).getString("xex_hash", "");
+        String hash = snapshot.xexHash;
         if (ready && hash.isEmpty() && !hashing) {
             // Installed by an older build: identify it once in the background.
             hashing = true;
@@ -307,7 +364,10 @@ public final class LauncherActivity extends Activity {
                     String h = sha256(new File(root(), "default.xex"));
                     getSharedPreferences(Settings.PREFS, MODE_PRIVATE).edit().putString("xex_hash", h).apply();
                 } catch (Exception ignored) {}
-                runOnUiThread(() -> { hashing = false; if (!importing) refresh(); });
+                runOnUiThread(() -> {
+                    hashing = false;
+                    if (!isFinishing() && !isDestroyed() && !importing) refresh();
+                });
             }, "XexHash").start();
             playButton.requestFocus();
             return;
@@ -321,11 +381,30 @@ public final class LauncherActivity extends Activity {
     }
 
     private void play() {
-        try { settings.writeGameConfig(root()); }
-        catch (IOException error) { toast("Could not save settings: " + error.getMessage()); return; }
-        getSharedPreferences(Settings.PREFS, MODE_PRIVATE).edit()
-            .putLong(PREF_LAST_LAUNCH_TS, System.currentTimeMillis()).apply();
-        startActivity(new Intent(this, GameActivity.class));
+        if (launching) return;
+        launching = true;
+        playButton.setEnabled(false);
+        LauncherIo.executor().execute(() -> {
+            IOException writeError = null;
+            try {
+                settings.writeGameConfig(root());
+            } catch (IOException error) {
+                writeError = error;
+            }
+            final IOException error = writeError;
+            runOnUiThread(() -> {
+                launching = false;
+                if (isFinishing() || isDestroyed()) return;
+                playButton.setEnabled(lastKnownReady && !importing);
+                if (error != null) {
+                    toast("Could not save settings: " + error.getMessage());
+                    return;
+                }
+                getSharedPreferences(Settings.PREFS, MODE_PRIVATE).edit()
+                    .putLong(PREF_LAST_LAUNCH_TS, System.currentTimeMillis()).apply();
+                startActivity(new Intent(this, GameActivity.class));
+            });
+        });
     }
 
     private void pick(int request) {
@@ -349,7 +428,7 @@ public final class LauncherActivity extends Activity {
     private void setImporting(boolean on) {
         importing = on;
         cancelImport = false;
-        isoButton.setEnabled(!on); zipButton.setEnabled(!on); playButton.setEnabled(!on && gameReady());
+        isoButton.setEnabled(!on); zipButton.setEnabled(!on); playButton.setEnabled(!on && lastKnownReady && !launching);
         cancelButton.setEnabled(true);
         cancelButton.setVisibility(on ? View.VISIBLE : View.GONE);
         progress.setVisibility(on ? View.VISIBLE : View.GONE);
@@ -542,8 +621,7 @@ public final class LauncherActivity extends Activity {
         return s.toString();
     }
 
-    private void updateDiagnosticsWarning() {
-        File r = root();
+    private String computeDiagnosticsWarning(File r) {
         GpuReport report = r != null ? readGpuReport(new File(r, GpuReport.FILE_NAME)) : null;
         String warning = report != null ? report.failureSummary() : null;
         if (warning == null) {
@@ -551,8 +629,7 @@ public final class LauncherActivity extends Activity {
             GpuReport.ExitDiagnostic exit = readLatestAbnormalExit(lastLaunch, false);
             if (exit != null) warning = exit.launcherSummary();
         }
-        diagnosticWarning.setVisibility(warning == null ? View.GONE : View.VISIBLE);
-        if (warning != null) diagnosticWarning.setText(warning);
+        return warning;
     }
 
     private static GpuReport readGpuReport(File file) {

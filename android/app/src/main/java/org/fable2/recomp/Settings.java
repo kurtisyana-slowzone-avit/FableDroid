@@ -35,16 +35,20 @@ final class Settings {
     boolean fxaa() { return prefs.getBoolean("fxaa", true); }
     boolean fineFoliage() { return prefs.getBoolean("fine_foliage", true); }
     String driver() {
+        return driver(GpuDetector.renderer());
+    }
+    String driver(String renderer) {
         return DriverPolicy.select(prefs.getString("gpu_driver", null),
             prefs.contains("bundled_driver") ? prefs.getBoolean("bundled_driver", true) : null,
-            GpuDetector.renderer());
+            renderer);
     }
     void setDriver(String id) { prefs.edit().putString("gpu_driver", id).apply(); }
     boolean logFps() { return prefs.getBoolean("log_fps", false); }
     GpuProfile.Mode mode() { return GpuProfile.Mode.parse(prefs.getString("graphics_profile", "AUTO")); }
     void setMode(GpuProfile.Mode mode) { prefs.edit().putString("graphics_profile", mode.name()).apply(); }
     /** The profile id the next launch writes, for the detected GPU and selected driver. */
-    String profileId() { return GpuProfile.resolve(GpuDetector.renderer(), driver(), mode()); }
+    String profileId() { return profileId(GpuDetector.renderer()); }
+    String profileId(String renderer) { return GpuProfile.resolve(renderer, driver(renderer), mode()); }
     int touchMode() { return prefs.getInt("touch_mode", TOUCH_AUTO); }
     float touchOpacity() { return prefs.getFloat("touch_opacity", 0.6f); }
     float touchScale() { return prefs.getFloat("touch_scale", 1f); }
@@ -88,8 +92,9 @@ final class Settings {
      * fable_2.overrides.toml to fable_2.toml and fable2_config.toml.
      */
     void writeGameConfig(File storage) throws IOException {
-        String selectedDriver = driver();
-        String profile = GpuProfile.resolve(GpuDetector.renderer(), selectedDriver, mode());
+        String renderer = GpuDetector.renderer();
+        String selectedDriver = driver(renderer);
+        String profile = GpuProfile.resolve(renderer, selectedDriver, mode());
         LinkedHashMap<String, String> managed = GpuProfile.managed(profile, new GpuProfile.Choices(
             resolutionScale(), msaa(), tripleBuffering(), skipIntros(), lowLatency(), fxaa(), fineFoliage(),
             selectedDriver, logFps()));
@@ -148,7 +153,7 @@ final class Settings {
 
     private void saveRecord(String key, Map<String, String> record) {
         String encoded = ConfigOverrides.encodeRecord(record);
-        if (!encoded.equals(prefs.getString(key, ""))) prefs.edit().putString(key, encoded).commit();
+        if (!encoded.equals(prefs.getString(key, ""))) prefs.edit().putString(key, encoded).apply();
     }
 
     private static List<String> readLines(File file) throws IOException {

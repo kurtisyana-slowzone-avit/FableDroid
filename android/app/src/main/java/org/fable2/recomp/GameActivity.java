@@ -7,6 +7,7 @@ import android.view.View;
 import java.util.Map;
 import android.view.ViewGroup;
 import android.view.KeyEvent;
+import org.libsdl.app.FableTouchInput;
 import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLControllerManager;
 
@@ -14,14 +15,26 @@ public final class GameActivity extends SDLActivity {
     private TouchControls touchControls;
     private Map<Integer, Integer> buttonMap;
     private int touchMode;
+    private boolean deviceListenerRegistered;
     private final InputManager.InputDeviceListener deviceListener = new InputManager.InputDeviceListener() {
-        @Override public void onInputDeviceAdded(int id) { updateTouchVisibility(); }
-        @Override public void onInputDeviceRemoved(int id) { updateTouchVisibility(); }
-        @Override public void onInputDeviceChanged(int id) { updateTouchVisibility(); }
+        @Override public void onInputDeviceAdded(int id) { onInputDevicesChanged(); }
+        @Override public void onInputDeviceRemoved(int id) { onInputDevicesChanged(); }
+        @Override public void onInputDeviceChanged(int id) { onInputDevicesChanged(); }
     };
+
+    private void onInputDevicesChanged() {
+        FableTouchInput.invalidateDeviceCache();
+        updateTouchVisibility();
+    }
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        FableTouchInput.invalidateDeviceCache();
+        InputManager inputManager = getSystemService(InputManager.class);
+        if (inputManager != null) {
+            inputManager.registerInputDeviceListener(deviceListener, null);
+            deviceListenerRegistered = true;
+        }
         Settings settings = new Settings(this);
         buttonMap = settings.buttonMap();
         touchMode = BuildConfig.DEBUG && getIntent().getBooleanExtra("benchmark", false)
@@ -30,12 +43,15 @@ public final class GameActivity extends SDLActivity {
             touchControls = new TouchControls(this, false);
             mLayout.addView(touchControls, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            getSystemService(InputManager.class).registerInputDeviceListener(deviceListener, null);
             updateTouchVisibility();
         }
     }
     @Override protected void onDestroy() {
-        if (touchControls != null) getSystemService(InputManager.class).unregisterInputDeviceListener(deviceListener);
+        if (deviceListenerRegistered) {
+            InputManager inputManager = getSystemService(InputManager.class);
+            if (inputManager != null) inputManager.unregisterInputDeviceListener(deviceListener);
+            deviceListenerRegistered = false;
+        }
         super.onDestroy();
     }
     @Override protected void onPause() {
@@ -69,19 +85,20 @@ public final class GameActivity extends SDLActivity {
                 SDLControllerManager.onNativePadUp(event.getDeviceId(), remapped, 0);
             return true;
         }
-        if (!event.isFromSource(InputDevice.SOURCE_GAMEPAD)
-                && !event.isFromSource(InputDevice.SOURCE_JOYSTICK)) {
+        if (!gamepad) {
             int button = mappedButton(event.getKeyCode());
-            int device = controllerDevice();
-            if (button != 0 && device >= 0) {
-                if (event.getAction() == KeyEvent.ACTION_DOWN) {
-                    if (event.getRepeatCount() == 0)
-                        SDLControllerManager.onNativePadDown(device, button, 0);
-                    return true;
-                }
-                if (event.getAction() == KeyEvent.ACTION_UP) {
-                    SDLControllerManager.onNativePadUp(device, button, 0);
-                    return true;
+            if (button != 0) {
+                int device = controllerDevice();
+                if (device >= 0) {
+                    if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                        if (event.getRepeatCount() == 0)
+                            SDLControllerManager.onNativePadDown(device, button, 0);
+                        return true;
+                    }
+                    if (event.getAction() == KeyEvent.ACTION_UP) {
+                        SDLControllerManager.onNativePadUp(device, button, 0);
+                        return true;
+                    }
                 }
             }
         }
@@ -89,14 +106,10 @@ public final class GameActivity extends SDLActivity {
     }
 
     private static int controllerDevice() {
-        for (int id : InputDevice.getDeviceIds()) {
-            InputDevice device = InputDevice.getDevice(id);
-            if (device != null && !device.isVirtual() && SDLControllerManager.isDeviceSDLJoystick(id)) return id;
-        }
-        return -1;
+        return FableTouchInput.cachedNonVirtualControllerId();
     }
 
-    private static int mappedButton(int key) {
+    static int mappedButton(int key) {
         switch (key) {
             case KeyEvent.KEYCODE_ENTER: case KeyEvent.KEYCODE_A: return KeyEvent.KEYCODE_BUTTON_A;
             case KeyEvent.KEYCODE_ESCAPE: case KeyEvent.KEYCODE_B: return KeyEvent.KEYCODE_BUTTON_B;

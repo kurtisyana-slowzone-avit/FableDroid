@@ -227,6 +227,25 @@ void WaitAnyUsesOnlyOneSignal() {
   }
 }
 
+void RepeatedSignalIsNotMergedIntoAWaitAny() {
+  for (int i = 0; i < 50; ++i) {
+    auto first = Event::CreateAutoResetEvent(false);
+    auto second = Event::CreateAutoResetEvent(false);
+    {
+      Waiter any([&] {
+        auto result = WaitAny(first.get(), second.get(), 20000ms);
+        CHECK(result.first == WaitResult::kSuccess && result.second == 1);
+      });
+      any.WaitUntilQueued();
+      second->Set();
+      first->Set();
+      second->Set();
+    }
+    CHECK(WaitFor(first.get(), 0ms) == WaitResult::kSuccess);
+    CHECK(WaitFor(second.get(), 0ms) == WaitResult::kSuccess);
+  }
+}
+
 // Every signal must reach exactly one of several competing waits.
 void NoSignalIsLostOrDuplicated() {
   constexpr int kSignals = 300;
@@ -422,6 +441,7 @@ int main() {
   ManualResetWakesEveryWaiter();
   WaitAnyStillSeesTheSignal();
   WaitAnyUsesOnlyOneSignal();
+  RepeatedSignalIsNotMergedIntoAWaitAny();
   TimedOutWaitAnyLeavesTheQueue();
   WaitAllDoesNotHoldAPartialSignal();
 #if defined(__ANDROID__)

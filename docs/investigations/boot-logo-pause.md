@@ -38,8 +38,11 @@ Times are from starting the app, sampled 10 times a second. Both versions ran on
 | After 3 | 0.2 s | 6.6 s | 24.2 s |
 | After 4 | 0.0 s | 6.6 s | 23.8 s |
 | After 5 | 0.1 s | 6.5 s | 23.9 s |
+| Final 1 | 0.1 s | 7.7 s | 24.9 s |
+| Final 2 | 0.1 s | 7.8 s | 25.0 s |
+| Final 3 | 0.1 s | 7.4 s | 24.8 s |
 
-The "after" launches ran commit `a7a7703`, before waits on several objects joined the queue. The "before" build had the uncapped Adreno 8xx tessellation change but not this one.
+The "after" launches ran commit `a7a7703`, before waits on several objects joined the queue. The "final" launches ran `379f78b`, which includes that change, straight after a play session. They were about a second slower overall, and the cause of that was not investigated. The "before" build had the uncapped Adreno 8xx tessellation change but not this one.
 
 ## Ruled out
 

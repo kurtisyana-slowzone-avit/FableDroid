@@ -92,7 +92,7 @@ spirv_implicit_lod_sampling_1d = false
 spirv_allow_contraction_pixel = false
 spirv_allow_contraction_vertex = false
 spirv_relaxed_precision_pixel = false
-tessellation_factor_cap = 8.0
+tessellation_factor_cap = 8.0       # Adreno 8xx: 0.0 (no cap)
 spirv_unconditional_unsigned_sample = true
 spirv_gamma_only_branch = true
 spirv_unsigned_texture_variant = true
@@ -110,6 +110,13 @@ draw_resolution_scale_y = 1
   plane drifted and the sky failed its depth test. Fixed by skipping depth-to-depth
   format-change transfers (`rt_transfer_skip_mask = 4`, set in
   `src/core/fable_2_app.h`).
+- **Black slabs on the ground (Adreno 8xx):** `tessellation_factor_cap = 8.0` limits how
+  finely the terrain is split, and in Bowerstone Old Town the ground folded into jagged
+  slabs. On a OnePlus 13 (Adreno 830, Turnip Gen8 V41), changing only this key to `0.0`
+  removed them. In one run of about 50 seconds each, the average went from 27.9 to
+  29.8 FPS and frames over 40 ms from 17% to 4%. The Qualcomm driver showed the same slabs
+  with the cap, but has not been tested without it. Adreno 7xx keeps the cap until it is
+  measured there.
 - **Pipeline cache never loading:** the cache file opened with its read position at
   the end, so it was treated as empty and rewritten each launch. Fixed in the SDK's
   `pipeline_cache.cpp`.

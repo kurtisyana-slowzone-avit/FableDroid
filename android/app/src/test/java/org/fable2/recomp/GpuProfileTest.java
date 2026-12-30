@@ -48,6 +48,11 @@ public class GpuProfileTest {
         {"vulkan_allow_present_mode_immediate", "false"},
         {"vulkan_allow_present_mode_fifo_relaxed", "false"},
     };
+    // The only values a measured device task has changed since 0.6.3, by GPU family. The frozen
+    // table above stays as released, and every other family must still match it exactly.
+    private static final String[][] MEASURED_8XX = {
+        {"tessellation_factor_cap", "0.0"},
+    };
     // Present modes that can tear. Every profile, Compatibility included, must disable them.
     private static final String[] TEARING_MODES = {
         "vulkan_allow_present_mode_immediate", "vulkan_allow_present_mode_fifo_relaxed" };
@@ -68,6 +73,11 @@ public class GpuProfileTest {
         managed.put("vulkan_android_custom_driver", "\"" + driver + "\"");
         managed.put("log_guest_fps_seconds", logFps ? "5" : "0");
         return managed;
+    }
+
+    private static LinkedHashMap<String, String> withMeasured(String profile, LinkedHashMap<String, String> frozen) {
+        if (profile.startsWith("adreno8xx-")) for (String[] kv : MEASURED_8XX) frozen.put(kv[0], kv[1]);
+        return frozen;
     }
 
     private static List<String> frozenMerge(List<String> lines, Map<String, String> managed) {
@@ -172,7 +182,7 @@ public class GpuProfileTest {
             assertEquals(GpuProfile.Mode.AUTO, GpuProfile.Mode.parse(invalid));
     }
 
-    @Test public void autoOutputIsByteIdenticalToFrozenLauncher() {
+    @Test public void autoOutputMatchesFrozenLauncherExceptMeasuredChanges() {
         for (String renderer : RENDERERS) for (String driver : DRIVERS) {
             String profile = GpuProfile.resolve(renderer, driver, GpuProfile.Mode.AUTO);
             for (int scale = 1; scale <= 3; ++scale) for (int flags = 0; flags < 128; ++flags) {
@@ -180,7 +190,8 @@ public class GpuProfileTest {
                 boolean low = (flags & 8) != 0, fxaa = (flags & 16) != 0, foliage = (flags & 32) != 0, fps = (flags & 64) != 0;
                 LinkedHashMap<String, String> actual = GpuProfile.managed(profile,
                     new GpuProfile.Choices(scale, msaa, triple, skip, low, fxaa, foliage, driver, fps));
-                LinkedHashMap<String, String> frozen = frozenManaged(scale, msaa, triple, skip, low, fxaa, foliage, driver, fps);
+                LinkedHashMap<String, String> frozen = withMeasured(profile,
+                    frozenManaged(scale, msaa, triple, skip, low, fxaa, foliage, driver, fps));
                 assertEquals(new ArrayList<>(frozen.entrySet()), new ArrayList<>(actual.entrySet()));
                 if (scale == 1 || flags == 127) {
                     for (List<String> existing : existingConfigs())
@@ -192,9 +203,18 @@ public class GpuProfileTest {
     }
 
     @Test public void hardwareProfilesKeepTodaysValues() {
-        LinkedHashMap<String, String> expected = frozenManaged(1, false, false, false, true, true, true, "", false);
-        for (String id : HARDWARE)
+        for (String id : HARDWARE) {
+            LinkedHashMap<String, String> expected = withMeasured(id,
+                frozenManaged(1, false, false, false, true, true, true, "", false));
             assertEquals(id, new ArrayList<>(expected.entrySet()), new ArrayList<>(GpuProfile.keys(id).entrySet()));
+        }
+    }
+
+    // A cap of 8 folds the ground into black slabs on Adreno 830. Only 8xx was measured.
+    @Test public void onlyAdreno8xxLeavesTessellationUncapped() {
+        for (String id : HARDWARE)
+            assertEquals(id, id.startsWith("adreno8xx-") ? "0.0" : "8.0",
+                GpuProfile.managed(id, defaults("")).get("tessellation_factor_cap"));
     }
 
     @Test public void everyProfileWritesTheSameKeysInTheSameOrder() {

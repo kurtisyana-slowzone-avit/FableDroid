@@ -48,7 +48,7 @@ final class GpuProfile {
         "adreno6xx-system", "adreno6xx-turnip", GENERIC_ID, COMPATIBILITY_ID)));
 
     // Measured on Adreno 740 with Turnip (see docs/ANDROID_PERFORMANCE.md). Every hardware
-    // profile uses these values until a measured device task changes one.
+    // profile starts from these values; ADRENO_8XX_VALUES holds what a device test has changed.
     private static final String[][] TUNED_BASE = {
         {"frame_wait_sleep_us", "100"},
         {"posix_precise_wait_sleep", "true"},
@@ -75,6 +75,12 @@ final class GpuProfile {
         // tuning, so Compatibility keeps them too. The MAILBOX switch is left to T-030 and T-032.
         {"vulkan_allow_present_mode_immediate", "false"},
         {"vulkan_allow_present_mode_fifo_relaxed", "false"},
+    };
+
+    // Measured on Adreno 830 (OnePlus 13). Applied over TUNED_BASE for both 8xx profiles.
+    private static final String[][] ADRENO_8XX_VALUES = {
+        // A cap of 8 folds the ground into black slabs in Bowerstone Old Town.
+        {"tessellation_factor_cap", "0.0"},
     };
 
     // Keys driven by launcher settings, with the values for a fresh install.
@@ -138,6 +144,9 @@ final class GpuProfile {
         if (!IDS.contains(profileId)) throw new IllegalArgumentException("Unknown GPU profile: " + profileId);
         LinkedHashMap<String, String> keys = new LinkedHashMap<>();
         for (String[] kv : TUNED_BASE) keys.put(kv[0], kv[1]);
+        if (profileId.startsWith("adreno8xx-")) {
+            for (String[] kv : ADRENO_8XX_VALUES) keys.put(kv[0], kv[1]);
+        }
         for (String[] kv : USER_DEFAULTS) keys.put(kv[0], kv[1]);
         if (COMPATIBILITY_ID.equals(profileId)) {
             for (String[] kv : COMPATIBILITY_VALUES) keys.put(kv[0], kv[1]);

@@ -71,7 +71,7 @@ Values were read from the code at SDK commit `cc5f03d` with the Android patch. `
 | `spirv_unconditional_unsigned_sample` | `fable_2.toml` | `false` | `true` | `false` | `shader-codegen` | yes | Part of the cheaper texture-fetch paths: 18.1 to 21.7 FPS (`ANDROID_PERFORMANCE.md`). |
 | `spirv_unsigned_texture_variant` | `fable_2.toml` | `false` | `true` | `false` | `shader-codegen` | no | Part of the cheaper texture-fetch paths: 18.1 to 21.7 FPS (`ANDROID_PERFORMANCE.md`). |
 | `spirv_vfetch_single_binding_switch` | `fable_2.toml` | `true` | `true` | `false` | `shader-codegen` | yes | Not measured. |
-| `tessellation_factor_cap` | `fable_2.toml` | `0.0` | `8.0` | `0.0` | `shader-codegen` | no | Factor 6 instead of 8: neutral or worse (`ANDROID_PERFORMANCE.md`). |
+| `tessellation_factor_cap` | `fable_2.toml` | `0.0` | `8.0`, or `0.0` on Adreno 8xx | `0.0` | `shader-codegen` | no | `8.0` folds the ground into black slabs on Adreno 830, so 8xx profiles leave it uncapped. Factor 6 instead of 8 on Adreno 740: neutral or worse (`ANDROID_PERFORMANCE.md`). |
 | `vulkan_android_mesa_cache` | `fable_2.toml` | `true` | `true`; only used when a custom driver is loaded | `false` | `shader-codegen` | yes | Not measured; T-043 checks it on a phone. Gives each custom driver its own `MESA_SHADER_CACHE_DIR` under `mesa_shader_cache/` in the app's cache folder. A value that is already set, including one from `vulkan_android_driver_env`, is kept. |
 | `vulkan_pipeline_cache_persist` | `fable_2.toml` | `false` | `false` | `false` | `shader-codegen` | yes | Not measured; T-064 measures it on phones before turning it on. Keeps compiled pipelines between launches in one `VkPipelineCache` file per GPU and driver version under `vulkan_pipeline_cache/` in the cache folder. A missing, damaged, mismatched or over-64 MB file is ignored and replaced, with one warning. Needs `store_shaders`. |
 
@@ -179,11 +179,11 @@ Values were read from the code at SDK commit `cc5f03d` with the Android patch. `
 |---|---|---|
 | Adreno 6xx | `adreno6xx-system`, `adreno6xx-turnip` | Same as the Adreno 740 tuning |
 | Adreno 7xx | `adreno7xx-system`, `adreno7xx-turnip` | The Adreno 740 tuning |
-| Adreno 8xx | `adreno8xx-system`, `adreno8xx-turnip` | Same as the Adreno 740 tuning |
+| Adreno 8xx | `adreno8xx-system`, `adreno8xx-turnip` | The Adreno 740 tuning, except `tessellation_factor_cap = 0.0` |
 | Any other or undetected GPU | `generic` | Same as the Adreno 740 tuning |
 | Compatibility mode on any GPU | `compatibility` | Managed reference values |
 
-An empty driver id selects the `-system` profile, and any bundled or downloaded driver selects `-turnip`. `AUTO` is byte-identical to the 0.6.3 launcher's output for every GPU, driver and launcher setting, except for the two tear-free present-mode keys added by T-029. The hardware profiles stay identical until measured device tasks change them.
+An empty driver id selects the `-system` profile, and any bundled or downloaded driver selects `-turnip`. `AUTO` is byte-identical to the 0.6.3 launcher's output for every GPU, driver and launcher setting, with two exceptions: the two tear-free present-mode keys added by T-029, and the uncapped tessellation factor on Adreno 8xx. Other hardware profiles keep the 0.6.3 values until measured device tasks change them.
 
 The mode is stored in the `graphics_profile` preference and defaults to `AUTO`. T-019 adds the launcher control.
 

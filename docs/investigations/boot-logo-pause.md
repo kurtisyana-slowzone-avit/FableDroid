@@ -24,7 +24,7 @@ A guest critical section leaves waiters asleep on an auto-reset event (`RtlEnter
 
 ## Fix
 
-A signal on an auto-reset event now goes to the oldest thread blocked in a single-object wait. The flag is set only if nobody is waiting. Waiters whose thread has died are skipped, because Android's thread termination runs no destructors.
+A signal on an auto-reset event now goes to the thread that has waited longest, whether it waits for that event alone or for any of several objects. The flag is set only if nobody is waiting. A wait for any object passes on signals it was handed but did not use. Each queued waiter is tied to its thread's lifetime, so a terminated thread is skipped even though it never unwinds its stack.
 
 Times are from starting the app, sampled 10 times a second. Both versions ran on the same phone with the same settings, one after the other.
 
@@ -39,7 +39,7 @@ Times are from starting the app, sampled 10 times a second. Both versions ran on
 | After 4 | 0.0 s | 6.6 s | 23.8 s |
 | After 5 | 0.1 s | 6.5 s | 23.9 s |
 
-The "before" build had the uncapped Adreno 8xx tessellation change but not this one.
+The "after" launches ran commit `a7a7703`, before waits on several objects joined the queue. The "before" build had the uncapped Adreno 8xx tessellation change but not this one.
 
 ## Ruled out
 
@@ -51,5 +51,5 @@ The "before" build had the uncapped Adreno 8xx tessellation change but not this 
 
 - Only start-up was measured. Gameplay with this change has not been tested or benchmarked.
 - Not run on other phones.
-- Waits on several objects at once and alertable waits poll, so they do not queue for a signal. POSIX semaphores and mutants still let the releasing thread win the race. Neither has been linked to a symptom.
+- A wait for all of several objects still polls and does not queue. Alertable waits run in short slices and lose their place between slices. POSIX semaphores and mutants still let the releasing thread win the race. Neither has been linked to a symptom.
 - Some white-screen reports on Adreno 8xx (`T-022`, upstream issues #1 and #5) may be this pause. That is unproven.

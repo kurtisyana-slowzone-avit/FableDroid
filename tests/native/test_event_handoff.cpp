@@ -11,12 +11,16 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <functional>
 #include <memory>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <pthread.h>
 #include <signal.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 using namespace std::chrono_literals;
@@ -39,8 +43,69 @@ WaitResult WaitFor(Event* event, std::chrono::milliseconds timeout) {
   return Wait(event, false, timeout);
 }
 
-// Long enough for a started thread to be asleep in its wait.
-void LetWaitersBlock() { std::this_thread::sleep_for(100ms); }
+// Polls instead of assuming how fast another thread gets somewhere.
+void WaitUntil(const std::function<bool()>& condition) {
+  auto deadline = std::chrono::steady_clock::now() + 20s;
+  while (!condition()) {
+    CHECK(std::chrono::steady_clock::now() < deadline);
+    std::this_thread::sleep_for(1ms);
+  }
+}
+
+// A thread that goes straight into a wait. WaitUntilQueued() returns once the
+// kernel reports it asleep, which it only is after it has queued on its event.
+class Waiter {
+ public:
+  explicit Waiter(std::function<void()> body)
+      : thread_([this, body = std::move(body)] {
+#if defined(__linux__)
+          thread_id_ = static_cast<int>(syscall(SYS_gettid));
+#endif
+          body();
+          done_ = true;
+        }) {}
+  ~Waiter() { thread_.join(); }
+
+  bool done() const { return done_; }
+
+  void WaitUntilQueued() {
+#if defined(__linux__)
+    WaitUntil([this] { return thread_id_ != 0; });
+    int asleep = 0;
+    WaitUntil([this, &asleep] {
+      asleep = IsAsleep(thread_id_) ? asleep + 1 : 0;
+      return asleep >= 5;
+    });
+#else
+    std::this_thread::sleep_for(200ms);
+#endif
+  }
+
+#if defined(__linux__)
+  static bool IsAsleep(int thread_id) {
+    char path[64];
+    char stat[256] = {};
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", thread_id);
+    FILE* file = std::fopen(path, "r");
+    if (!file) {
+      return false;
+    }
+    size_t size = std::fread(stat, 1, sizeof(stat) - 1, file);
+    std::fclose(file);
+    const char* name_end = size ? std::strrchr(stat, ')') : nullptr;
+    return name_end && name_end[1] == ' ' && name_end[2] == 'S';
+  }
+#endif
+
+ private:
+  std::atomic<int> thread_id_{0};
+  std::atomic<bool> done_{false};
+  std::thread thread_;
+};
+
+std::function<void()> ExpectSignal(Event* event) {
+  return [event] { CHECK(WaitFor(event, 20000ms) == WaitResult::kSuccess); };
+}
 
 void SignalWithoutWaiterIsKept() {
   auto event = Event::CreateAutoResetEvent(false);
@@ -53,40 +118,27 @@ void SignalWithoutWaiterIsKept() {
 void SignallerCannotTakeBackItsSignal() {
   for (int i = 0; i < 20; ++i) {
     auto event = Event::CreateAutoResetEvent(false);
-    std::atomic<bool> woke{false};
-    std::thread waiter([&] {
-      CHECK(WaitFor(event.get(), 5000ms) == WaitResult::kSuccess);
-      woke = true;
-    });
-    std::this_thread::sleep_for(20ms);
+    Waiter waiter(ExpectSignal(event.get()));
+    waiter.WaitUntilQueued();
     event->Set();
     CHECK(WaitFor(event.get(), 0ms) == WaitResult::kTimeout);
-    waiter.join();
-    CHECK(woke);
   }
 }
 
 void EachSignalWakesOneWaiterInOrder() {
   auto event = Event::CreateAutoResetEvent(false);
-  std::atomic<int> woken{0};
-  int order[3] = {-1, -1, -1};
-  std::vector<std::thread> waiters;
+  std::vector<std::unique_ptr<Waiter>> waiters;
   for (int i = 0; i < 3; ++i) {
-    waiters.emplace_back([&, i] {
-      CHECK(WaitFor(event.get(), 5000ms) == WaitResult::kSuccess);
-      order[woken++] = i;
-    });
-    LetWaitersBlock();
+    waiters.push_back(std::make_unique<Waiter>(ExpectSignal(event.get())));
+    waiters.back()->WaitUntilQueued();
   }
   for (int i = 0; i < 3; ++i) {
     event->Set();
-    LetWaitersBlock();
-    CHECK(woken == i + 1);
+    WaitUntil([&] { return waiters[i]->done(); });
+    for (int later = i + 1; later < 3; ++later) {
+      CHECK(!waiters[later]->done());
+    }
   }
-  for (auto& waiter : waiters) {
-    waiter.join();
-  }
-  CHECK(order[0] == 0 && order[1] == 1 && order[2] == 2);
   CHECK(WaitFor(event.get(), 0ms) == WaitResult::kTimeout);
 }
 
@@ -99,66 +151,155 @@ void TimedOutWaiterLeavesTheQueue() {
 
 void ResetDoesNotRevokeAHandedOverSignal() {
   auto event = Event::CreateAutoResetEvent(false);
-  std::thread waiter([&] { CHECK(WaitFor(event.get(), 5000ms) == WaitResult::kSuccess); });
-  LetWaitersBlock();
+  Waiter waiter(ExpectSignal(event.get()));
+  waiter.WaitUntilQueued();
   event->Set();
   event->Reset();
-  waiter.join();
 }
 
 void ManualResetWakesEveryWaiter() {
   auto event = Event::CreateManualResetEvent(false);
-  std::vector<std::thread> waiters;
-  for (int i = 0; i < 3; ++i) {
-    waiters.emplace_back([&] { CHECK(WaitFor(event.get(), 5000ms) == WaitResult::kSuccess); });
-  }
-  LetWaitersBlock();
-  event->Set();
-  for (auto& waiter : waiters) {
-    waiter.join();
+  {
+    Waiter first(ExpectSignal(event.get()));
+    Waiter second(ExpectSignal(event.get()));
+    first.WaitUntilQueued();
+    second.WaitUntilQueued();
+    event->Set();
   }
   CHECK(WaitFor(event.get(), 0ms) == WaitResult::kSuccess);
   event->Reset();
   CHECK(WaitFor(event.get(), 0ms) == WaitResult::kTimeout);
 }
 
+std::pair<WaitResult, size_t> WaitAny(Event* first, Event* second,
+                                      std::chrono::milliseconds timeout) {
+  rex::thread::WaitHandle* handles[] = {first, second};
+  return rex::thread::WaitMultiple(handles, 2, false, false, timeout);
+}
+
 void WaitAnyStillSeesTheSignal() {
   auto first = Event::CreateAutoResetEvent(false);
   auto second = Event::CreateAutoResetEvent(false);
-  rex::thread::WaitHandle* handles[] = {first.get(), second.get()};
-  std::thread waiter([&] {
-    auto result = rex::thread::WaitMultiple(handles, 2, false, false, 5000ms);
+  Waiter waiter([&] {
+    auto result = WaitAny(first.get(), second.get(), 20000ms);
     CHECK(result.first == WaitResult::kSuccess && result.second == 1);
   });
-  LetWaitersBlock();
+  waiter.WaitUntilQueued();
   second->Set();
-  waiter.join();
+}
+
+void WaitAnyIsNotPassedOver() {
+  auto event = Event::CreateAutoResetEvent(false);
+  auto other = Event::CreateAutoResetEvent(false);
+  Waiter any([&] {
+    auto result = WaitAny(other.get(), event.get(), 20000ms);
+    CHECK(result.first == WaitResult::kSuccess && result.second == 1);
+  });
+  any.WaitUntilQueued();
+  Waiter single(ExpectSignal(event.get()));
+  single.WaitUntilQueued();
+  event->Set();
+  WaitUntil([&] { return any.done(); });
+  CHECK(!single.done());
+  event->Set();
+}
+
+void WaitAnyPassesOnSignalsItDoesNotUse() {
+  for (int i = 0; i < 20; ++i) {
+    auto first = Event::CreateAutoResetEvent(false);
+    auto second = Event::CreateAutoResetEvent(false);
+    size_t used = 2;
+    {
+      Waiter any([&] {
+        auto result = WaitAny(first.get(), second.get(), 20000ms);
+        CHECK(result.first == WaitResult::kSuccess);
+        used = result.second;
+      });
+      any.WaitUntilQueued();
+      first->Set();
+      second->Set();
+    }
+    CHECK(used < 2);
+    CHECK(WaitFor(first.get(), 0ms) == (used == 0 ? WaitResult::kTimeout : WaitResult::kSuccess));
+    CHECK(WaitFor(second.get(), 0ms) == (used == 1 ? WaitResult::kTimeout : WaitResult::kSuccess));
+  }
+}
+
+void TimedOutWaitAnyLeavesTheQueue() {
+  auto first = Event::CreateAutoResetEvent(false);
+  auto second = Event::CreateAutoResetEvent(false);
+  CHECK(WaitAny(first.get(), second.get(), 10ms).first == WaitResult::kTimeout);
+  first->Set();
+  CHECK(WaitFor(first.get(), 0ms) == WaitResult::kSuccess);
+}
+
+void WaitAllDoesNotHoldAPartialSignal() {
+  auto first = Event::CreateAutoResetEvent(false);
+  auto second = Event::CreateAutoResetEvent(false);
+  Waiter all([&] {
+    rex::thread::WaitHandle* handles[] = {first.get(), second.get()};
+    auto result = rex::thread::WaitMultiple(handles, 2, true, false, 20000ms);
+    CHECK(result.first == WaitResult::kSuccess);
+  });
+  all.WaitUntilQueued();
+  first->Set();
+  CHECK(WaitFor(first.get(), 1000ms) == WaitResult::kSuccess);
+  first->Set();
+  second->Set();
 }
 
 #if defined(__ANDROID__)
 // Android terminates a thread with pthread_exit() in a signal handler, which
-// runs no destructors, so the dead thread cannot remove itself from the queue.
+// does not unwind the stack, so the thread cannot leave the queue by itself.
+// (glibc unwinds on pthread_cancel() and aborts in a noexcept wait.)
 void DeadWaiterDoesNotSwallowTheSignal() {
   auto event = Event::CreateAutoResetEvent(false);
   struct sigaction action = {};
   struct sigaction previous = {};
   action.sa_handler = [](int) { pthread_exit(nullptr); };
   sigaction(SIGUSR2, &action, &previous);
+  std::atomic<int> thread_id{0};
+  std::pair<Event*, std::atomic<int>*> argument{event.get(), &thread_id};
   pthread_t dead;
   CHECK(pthread_create(
             &dead, nullptr,
-            [](void* target) -> void* {
-              WaitFor(static_cast<Event*>(target), 5000ms);
+            [](void* parameter) -> void* {
+              auto [target, id] = *static_cast<decltype(argument)*>(parameter);
+              *id = gettid();
+              WaitFor(target, 20000ms);
               return nullptr;
             },
-            event.get()) == 0);
-  LetWaitersBlock();
+            &argument) == 0);
+  WaitUntil([&] { return thread_id != 0; });
+  int asleep = 0;
+  WaitUntil([&] { return (asleep = Waiter::IsAsleep(thread_id) ? asleep + 1 : 0) >= 5; });
   pthread_kill(dead, SIGUSR2);
   pthread_join(dead, nullptr);
   sigaction(SIGUSR2, &previous, nullptr);
 
   event->Set();
   CHECK(WaitFor(event.get(), 0ms) == WaitResult::kSuccess);
+}
+
+// Thread::Terminate() returns before the thread is gone.
+void TerminatedThreadIsNotHandedASignal() {
+  for (int i = 0; i < 20; ++i) {
+    auto event = Event::CreateAutoResetEvent(false);
+    std::atomic<int> thread_id{0};
+    auto thread = rex::thread::Thread::Create({}, [&] {
+      thread_id = gettid();
+      WaitFor(event.get(), 20000ms);
+    });
+    CHECK(thread);
+    WaitUntil([&] { return thread_id != 0; });
+    int asleep = 0;
+    WaitUntil([&] { return (asleep = Waiter::IsAsleep(thread_id) ? asleep + 1 : 0) >= 5; });
+    thread->Terminate(0);
+    event->Set();
+    CHECK(WaitFor(event.get(), 0ms) == WaitResult::kSuccess);
+    // The dying thread still uses the event until the kernel removes it.
+    WaitUntil([&] { return syscall(SYS_tgkill, getpid(), thread_id.load(), 0) != 0; });
+  }
 }
 #endif
 
@@ -184,20 +325,24 @@ class GuestStyleLock {
 void FrameLongHoldsDoNotStarveOtherThreads() {
   GuestStyleLock lock;
   std::atomic<bool> stop{false};
+  std::atomic<int> turns{0};
   std::thread renderer([&] {
     while (!stop) {
       lock.Enter();
+      ++turns;
       std::this_thread::sleep_for(10ms);
       lock.Leave();
     }
   });
-  std::this_thread::sleep_for(30ms);
+  WaitUntil([&] { return turns > 0; });
   for (int i = 0; i < 20; ++i) {
-    auto start = std::chrono::steady_clock::now();
+    // Counting the renderer's turns keeps a slow machine from failing this.
+    // One is normal; a few more are possible before this thread has queued.
+    int before = turns;
     lock.Enter();
-    auto waited = std::chrono::steady_clock::now() - start;
+    int waited = turns - before;
     lock.Leave();
-    CHECK(waited < 500ms);
+    CHECK(waited < 10);
     std::this_thread::sleep_for(2ms);
   }
   stop = true;
@@ -211,13 +356,18 @@ int main() {
   TimedOutWaiterLeavesTheQueue();
   ManualResetWakesEveryWaiter();
   WaitAnyStillSeesTheSignal();
+  WaitAnyPassesOnSignalsItDoesNotUse();
+  TimedOutWaitAnyLeavesTheQueue();
+  WaitAllDoesNotHoldAPartialSignal();
 #if defined(__ANDROID__)
   DeadWaiterDoesNotSwallowTheSignal();
+  TerminatedThreadIsNotHandedASignal();
 #endif
   std::puts("basic event behaviour ok");
   ResetDoesNotRevokeAHandedOverSignal();
   SignallerCannotTakeBackItsSignal();
   EachSignalWakesOneWaiterInOrder();
+  WaitAnyIsNotPassedOver();
   FrameLongHoldsDoNotStarveOtherThreads();
   std::puts("event handoff tests passed");
   return 0;

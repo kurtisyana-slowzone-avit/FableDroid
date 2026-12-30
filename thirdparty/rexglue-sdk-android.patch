@@ -2502,7 +2502,7 @@ index b52bf39..77f98b3 100644
  #include <rex/math.h>
  #include <rex/memory/utils.h>
 diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
-index 9ac8d15..c225aa7 100644
+index 9ac8d15..7e96d66 100644
 --- a/src/core/threading_posix.cpp
 +++ b/src/core/threading_posix.cpp
 @@ -6,6 +6,7 @@
@@ -2513,7 +2513,15 @@ index 9ac8d15..c225aa7 100644
  #include <rex/platform.h>
  #include <rex/thread.h>
  
-@@ -36,16 +37,20 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
+@@ -21,6 +22,7 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
+ #include <deque>
+ #include <limits>
+ #include <memory>
++#include <optional>
+ 
+ #include <pthread.h>
+ #include <semaphore.h>
+@@ -36,16 +38,20 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
  #include <unistd.h>
  
  #include <rex/assert.h>
@@ -2535,7 +2543,7 @@ index 9ac8d15..c225aa7 100644
  #include <rex/string.h>
  #endif
  
-@@ -267,10 +272,26 @@ static sem_t* RexCreateAnonymousSemaphore() {
+@@ -267,10 +273,71 @@ static sem_t* RexCreateAnonymousSemaphore() {
  }
  #endif  // __APPLE__
  
@@ -2555,6 +2563,51 @@ index 9ac8d15..c225aa7 100644
 +  return holder.life;
 +}
 +
++// One blocking wait, shared by every object it is queued on. A wait uses only
++// one signal, so the first object to claim it wins and the others skip it.
++struct PendingWait {
++  static constexpr size_t kUnclaimed = std::numeric_limits<size_t>::max();
++
++  bool Claim(size_t index) {
++    size_t expected = kUnclaimed;
++    return winner.compare_exchange_strong(expected, index);
++  }
++  bool claimed() const { return winner.load() != kUnclaimed; }
++
++  const std::shared_ptr<WaiterThreadLife> thread = CurrentWaiterThreadLife();
++  // Index of the object whose signal this wait has used.
++  std::atomic<size_t> winner{kUnclaimed};
++};
++
++#if REX_PLATFORM_ANDROID
++// Makes the calling thread hold back Thread::Terminate().
++static void BlockTermination(sigset_t* previous) {
++  sigset_t terminate;
++  sigemptyset(&terminate);
++  sigaddset(&terminate, GetSystemSignal(SignalType::kThreadTerminate));
++  pthread_sigmask(SIG_BLOCK, &terminate, previous);
++}
++#endif
++
++// Puts off Thread::Terminate() while the calling thread holds the locks of
++// objects it waits on. Bionic has no robust mutexes, so a thread killed there
++// would leave them locked forever.
++class TerminationDeferral {
++ public:
++#if REX_PLATFORM_ANDROID
++  TerminationDeferral() { BlockTermination(&previous_); }
++  // A termination requested meanwhile happens here.
++  ~TerminationDeferral() { pthread_sigmask(SIG_SETMASK, &previous_, nullptr); }
++
++ private:
++  sigset_t previous_;
++#else
++  TerminationDeferral() {}
++#endif
++  TerminationDeferral(const TerminationDeferral&) = delete;
++  TerminationDeferral& operator=(const TerminationDeferral&) = delete;
++};
++
  class PosixConditionBase {
   public:
    PosixConditionBase() {
@@ -2563,7 +2616,7 @@ index 9ac8d15..c225aa7 100644
      // Use robust mutexes so waits can recover if owner thread terminates.
      pthread_mutexattr_t attr;
      if (pthread_mutexattr_init(&attr) == 0) {
-@@ -289,8 +310,7 @@ class PosixConditionBase {
+@@ -289,8 +356,7 @@ class PosixConditionBase {
  
    WaitResult Wait(std::chrono::milliseconds timeout) {
      bool executed;
@@ -2573,7 +2626,7 @@ index 9ac8d15..c225aa7 100644
      auto native_mutex = static_cast<pthread_mutex_t*>(mutex_.native_handle());
      int lock_result = pthread_mutex_lock(native_mutex);
      if (lock_result == EOWNERDEAD) {
-@@ -302,18 +322,21 @@ class PosixConditionBase {
+@@ -302,18 +368,27 @@ class PosixConditionBase {
  #else
      std::unique_lock<std::mutex> lock(mutex_);
  #endif
@@ -2582,33 +2635,43 @@ index 9ac8d15..c225aa7 100644
        executed = true;
 +      post_execution();
      } else {
-+      const uint64_t ticket = begin_wait();
-+      auto predicate = [this, ticket] { return this->wait_satisfied(ticket); };
++      const auto wait = std::make_shared<PendingWait>();
++      begin_wait(wait, 0);
++      auto predicate = [this, &wait] { return wait->claimed() || this->signaled_while_queued(); };
        if (timeout == std::chrono::milliseconds::max()) {
          cond_.wait(lock, predicate);
          executed = true;  // Did not time out;
        } else {
          executed = cond_.wait_for(lock, timeout, predicate);
        }
-+      end_wait(ticket, executed);
++      if (!wait->claimed()) {
++        end_wait(wait.get());
++        if (executed) {
++          post_execution();
++        }
++      }
      }
      if (executed) {
 -      post_execution();
        return WaitResult::kSuccess;
      } else {
        return WaitResult::kTimeout;
-@@ -335,6 +358,10 @@ class PosixConditionBase {
+@@ -335,16 +410,22 @@ class PosixConditionBase {
                          ? std::chrono::steady_clock::time_point::max()
                          : start_time + timeout;
  
 +    // Set once a wait for any object has queued itself on every object, so that
 +    // threads blocked on just one of them cannot take every signal.
-+    std::vector<uint64_t> tickets;
++    std::shared_ptr<PendingWait> wait;
 +
      while (true) {
        size_t first_signaled = std::numeric_limits<size_t>::max();
        bool condition_met = false;
-@@ -344,7 +371,7 @@ class PosixConditionBase {
+       bool all_locked = true;
+ 
++      // Declared before the locks, so that they are released first.
++      std::optional<TerminationDeferral> deferral(std::in_place);
+       std::vector<std::unique_lock<std::mutex>> locks;
        locks.reserve(handles.size());
  
        for (size_t i = 0; i < handles.size(); ++i) {
@@ -2617,55 +2680,77 @@ index 9ac8d15..c225aa7 100644
          auto native_mutex = static_cast<pthread_mutex_t*>(handles[i]->mutex_.native_handle());
          int result = pthread_mutex_trylock(native_mutex);
          if (result == 0 || result == EOWNERDEAD) {
-@@ -385,7 +412,7 @@ class PosixConditionBase {
+@@ -367,6 +448,7 @@ class PosixConditionBase {
+ 
+       if (!all_locked) {
+         locks.clear();
++        deferral.reset();
+         std::this_thread::yield();
+         continue;
+       }
+@@ -383,9 +465,12 @@ class PosixConditionBase {
+           }
+         }
          condition_met = all_signaled;
++      } else if (wait && wait->claimed()) {
++        first_signaled = wait->winner.load();
++        condition_met = true;
        } else {
          for (size_t i = 0; i < handles.size(); ++i) {
 -          if (handles[i]->signaled()) {
-+          if (tickets.empty() ? handles[i]->signaled() : handles[i]->wait_satisfied(tickets[i])) {
++          if (wait ? handles[i]->signaled_while_queued() : handles[i]->signaled()) {
              first_signaled = i;
              condition_met = true;
              break;
-@@ -398,25 +425,56 @@ class PosixConditionBase {
+@@ -393,30 +478,64 @@ class PosixConditionBase {
+         }
+       }
+ 
++      // Every handle is locked here, so no object can claim the wait meanwhile.
++      auto leave_queues = [&handles, &wait] {
++        if (wait) {
++          for (PosixConditionBase* handle : handles) {
++            handle->end_wait(wait.get());
++          }
++          wait.reset();
++        }
++      };
++
+       if (condition_met) {
+         if (wait_all) {
            for (size_t i = 0; i < handles.size(); ++i) {
              handles[i]->post_execution();
            }
--        } else {
-+        } else if (tickets.empty()) {
-           handles[first_signaled]->post_execution();
-+        } else {
-+          for (size_t i = 0; i < handles.size(); ++i) {
-+            if (i == first_signaled) {
-+              handles[i]->end_wait(tickets[i], true);
-+            } else {
-+              handles[i]->cancel_wait(tickets[i]);
-+            }
+         } else {
+-          handles[first_signaled]->post_execution();
++          if (!wait || !wait->claimed()) {
++            handles[first_signaled]->post_execution();
 +          }
++          leave_queues();
          }
          return std::make_pair(WaitResult::kSuccess, first_signaled);
        }
  
-+      auto now = std::chrono::steady_clock::now();
-+      // A wait for all objects must not hold on to a signal while it waits for
-+      // the others, so it never queues.
-+      if (!wait_all && tickets.empty() && now < end_time) {
-+        tickets.reserve(handles.size());
-+        for (PosixConditionBase* handle : handles) {
-+          tickets.push_back(handle->begin_wait());
-+        }
-+      }
-+
-       locks.clear();
- 
--      auto now = std::chrono::steady_clock::now();
+-      locks.clear();
+-
+       auto now = std::chrono::steady_clock::now();
        if (now >= end_time) {
-+        for (size_t i = 0; i < tickets.size(); ++i) {
-+          std::unique_lock<std::mutex> lock(handles[i]->mutex_);
-+          handles[i]->cancel_wait(tickets[i]);
-+        }
++        leave_queues();
          return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
        }
  
++      // A wait for all objects must not hold on to a signal while it waits for
++      // the others, so it never queues.
++      if (!wait_all && !wait) {
++        wait = std::make_shared<PendingWait>();
++        for (size_t i = 0; i < handles.size(); ++i) {
++          handles[i]->begin_wait(wait, i);
++        }
++      }
++
++      locks.clear();
++      deferral.reset();
++
        if (timeout == std::chrono::milliseconds::max()) {
          std::this_thread::sleep_for(std::chrono::milliseconds(1));
        } else {
@@ -2688,96 +2773,66 @@ index 9ac8d15..c225aa7 100644
        }
      }
    }
-@@ -428,6 +486,17 @@ class PosixConditionBase {
+@@ -428,6 +547,13 @@ class PosixConditionBase {
   protected:
    inline virtual bool signaled() const = 0;
    inline virtual void post_execution() = 0;
 +  // Called with mutex_ held around a blocking wait. Objects that hand a signal
-+  // to one particular waiter override these. cancel_wait() ends a wait that did
-+  // not use this object, so a signal already handed to it must be passed on.
-+  virtual uint64_t begin_wait() { return 0; }
-+  virtual bool wait_satisfied([[maybe_unused]] uint64_t ticket) const { return signaled(); }
-+  virtual void end_wait([[maybe_unused]] uint64_t ticket, bool satisfied) {
-+    if (satisfied) {
-+      post_execution();
-+    }
-+  }
-+  virtual void cancel_wait([[maybe_unused]] uint64_t ticket) {}
++  // to one particular waiter override these and claim the wait to do so.
++  virtual void begin_wait([[maybe_unused]] const std::shared_ptr<PendingWait>& wait,
++                          [[maybe_unused]] size_t index) {}
++  virtual void end_wait([[maybe_unused]] const PendingWait* wait) {}
++  // Whether a queued wait can take the signal itself instead of being claimed.
++  virtual bool signaled_while_queued() const { return signaled(); }
    std::condition_variable cond_;
    std::mutex mutex_;
  };
-@@ -448,8 +517,12 @@ class PosixCondition<Event> : public PosixConditionBase {
+@@ -448,7 +574,14 @@ class PosixCondition<Event> : public PosixConditionBase {
  
    bool Signal() override {
      auto lock = std::unique_lock<std::mutex>(mutex_);
 -    signal_ = true;
--    cond_.notify_all();
 +    // As on the console and on Windows, a synchronization event releases a
 +    // thread that is already waiting and stays unsignaled. Only setting
 +    // signal_ would let the calling thread wait again and take the signal back
 +    // before the waiter runs, so a guest critical section held for most of
 +    // every frame would starve the other threads.
-+    Deliver();
++    if (manual_reset_ || !HandToOldestWaiter()) {
++      signal_ = true;
++    }
+     cond_.notify_all();
      return true;
    }
- 
-@@ -465,8 +538,70 @@ class PosixCondition<Event> : public PosixConditionBase {
+@@ -465,8 +598,42 @@ class PosixCondition<Event> : public PosixConditionBase {
        signal_ = false;
      }
    }
 +
-+  uint64_t begin_wait() override {
-+    if (manual_reset_) {
-+      return 0;
-+    }
-+    waiters_.push_back({++last_ticket_, CurrentWaiterThreadLife(), false});
-+    return last_ticket_;
-+  }
-+  bool wait_satisfied(uint64_t ticket) const override {
-+    if (manual_reset_) {
-+      return signal_;
-+    }
-+    for (const Waiter& waiter : waiters_) {
-+      if (waiter.ticket == ticket) {
-+        return waiter.released;
-+      }
-+    }
-+    return false;
-+  }
-+  void end_wait(uint64_t ticket, [[maybe_unused]] bool satisfied) override {
-+    // A released waiter consumed its own signal; signal_ belongs to later waits.
-+    std::erase_if(waiters_, [ticket](const Waiter& waiter) { return waiter.ticket == ticket; });
-+  }
-+
-+  void cancel_wait(uint64_t ticket) override {
-+    const bool unused_signal = !manual_reset_ && wait_satisfied(ticket);
-+    end_wait(ticket, false);
-+    if (unused_signal) {
-+      Deliver();
++  void begin_wait(const std::shared_ptr<PendingWait>& wait, size_t index) override {
++    if (!manual_reset_) {
++      waiters_.push_back({wait, index});
 +    }
 +  }
++  void end_wait(const PendingWait* wait) override {
++    std::erase_if(waiters_, [wait](const Waiter& waiter) { return waiter.wait.get() == wait; });
++  }
++  // A terminated thread may still run for a moment after it was skipped. It
++  // must not take the signal that was kept for others.
++  bool signaled_while_queued() const override { return manual_reset_ && signal_; }
 +
 +  struct Waiter {
-+    uint64_t ticket;
-+    std::shared_ptr<WaiterThreadLife> thread;
-+    bool released;
++    std::shared_ptr<PendingWait> wait;
++    size_t index;  // Of this event among the objects of the wait.
 +  };
 +
-+  void Deliver() {
-+    if (manual_reset_ || !HandToOldestWaiter()) {
-+      signal_ = true;
-+    }
-+    cond_.notify_all();
-+  }
-+
 +  bool HandToOldestWaiter() {
-+    // A dead thread cannot remove itself or use a signal.
-+    std::erase_if(waiters_, [](const Waiter& waiter) {
-+      return !waiter.thread->alive.load(std::memory_order_acquire);
-+    });
-+    for (Waiter& waiter : waiters_) {
-+      if (!waiter.released) {
-+        waiter.released = true;
++    while (!waiters_.empty()) {
++      const Waiter waiter = std::move(waiters_.front());
++      waiters_.pop_front();
++      // A dead thread cannot use a signal, and a wait that another object has
++      // already claimed does not need this one.
++      if (waiter.wait->thread->alive.load(std::memory_order_acquire) &&
++          waiter.wait->Claim(waiter.index)) {
 +        return true;
 +      }
 +    }
@@ -2788,11 +2843,10 @@ index 9ac8d15..c225aa7 100644
    const bool manual_reset_;
 +  // Threads blocked on an auto-reset event, oldest first.
 +  std::deque<Waiter> waiters_;
-+  uint64_t last_ticket_ = 0;
  };
  
  template <>
-@@ -971,6 +1106,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -971,6 +1138,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
          return;
        }
        state_ = State::kFinished;
@@ -2804,7 +2858,17 @@ index 9ac8d15..c225aa7 100644
      }
  
      {
-@@ -1030,6 +1170,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -981,6 +1153,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+       cond_.notify_all();
+     }
+     if (is_current_thread) {
++#if REX_PLATFORM_ANDROID
++      BlockTermination(nullptr);
++#endif
+       pthread_exit(reinterpret_cast<void*>(exit_code));
+     } else {
+ #if REX_PLATFORM_ANDROID
+@@ -1030,6 +1205,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
    bool signaled_;
    int exit_code_;
    State state_;             // Protected by state_mutex_
@@ -2812,7 +2876,7 @@ index 9ac8d15..c225aa7 100644
    uint32_t suspend_count_;  // Protected by state_mutex_
  #if defined(__APPLE__)
    sem_t* suspend_sem_ = SEM_FAILED;
-@@ -1106,8 +1247,10 @@ std::chrono::milliseconds ComputeAlertableWaitTimeout(
+@@ -1106,8 +1282,10 @@ std::chrono::milliseconds ComputeAlertableWaitTimeout(
    if (deadline == std::chrono::steady_clock::time_point::max()) {
      return kAlertablePollSlice;
    }
@@ -2825,7 +2889,7 @@ index 9ac8d15..c225aa7 100644
    if (remaining <= std::chrono::milliseconds::zero()) {
      return std::chrono::milliseconds::zero();
    }
-@@ -1419,6 +1562,7 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+@@ -1419,6 +1597,7 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
    current_thread_condition_ = &thread->handle_;
    {
      std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
@@ -2833,6 +2897,19 @@ index 9ac8d15..c225aa7 100644
      thread->handle_.state_ = create_suspended ? State::kSuspended : State::kRunning;
      // Arm the suspend counter in the SAME critical section that publishes the
      // started state. Resume() only waits for state_ != kUninitialized, so if it
+@@ -1439,6 +1618,12 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+ 
+   start_routine();
+ 
++#if REX_PLATFORM_ANDROID
++  // The thread is ending by itself. Being killed during its cleanup could leave
++  // locks of this object, the allocator or the dynamic linker held forever.
++  BlockTermination(nullptr);
++#endif
++
+   {
+     std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
+     thread->handle_.state_ = State::kFinished;
 diff --git a/src/graphics/CMakeLists.txt b/src/graphics/CMakeLists.txt
 index a25e6b7..be35c3a 100644
 --- a/src/graphics/CMakeLists.txt

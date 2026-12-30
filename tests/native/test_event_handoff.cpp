@@ -204,25 +204,69 @@ void WaitAnyIsNotPassedOver() {
   event->Set();
 }
 
-void WaitAnyPassesOnSignalsItDoesNotUse() {
-  for (int i = 0; i < 20; ++i) {
+void WaitAnyUsesOnlyOneSignal() {
+  for (int i = 0; i < 50; ++i) {
     auto first = Event::CreateAutoResetEvent(false);
     auto second = Event::CreateAutoResetEvent(false);
-    size_t used = 2;
+    const bool reset = i % 2;
     {
       Waiter any([&] {
         auto result = WaitAny(first.get(), second.get(), 20000ms);
-        CHECK(result.first == WaitResult::kSuccess);
-        used = result.second;
+        CHECK(result.first == WaitResult::kSuccess && result.second == 0);
       });
       any.WaitUntilQueued();
       first->Set();
       second->Set();
+      if (reset) {
+        second->Reset();
+      }
     }
-    CHECK(used < 2);
-    CHECK(WaitFor(first.get(), 0ms) == (used == 0 ? WaitResult::kTimeout : WaitResult::kSuccess));
-    CHECK(WaitFor(second.get(), 0ms) == (used == 1 ? WaitResult::kTimeout : WaitResult::kSuccess));
+    CHECK(WaitFor(first.get(), 0ms) == WaitResult::kTimeout);
+    // The wait must neither use up the second signal nor undo its reset.
+    CHECK(WaitFor(second.get(), 0ms) == (reset ? WaitResult::kTimeout : WaitResult::kSuccess));
   }
+}
+
+// Every signal must reach exactly one of several competing waits.
+void NoSignalIsLostOrDuplicated() {
+  constexpr int kSignals = 300;
+  std::unique_ptr<Event> events[] = {Event::CreateAutoResetEvent(false),
+                                     Event::CreateAutoResetEvent(false)};
+  std::atomic<int> received[2] = {};
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> threads;
+  for (int i = 0; i < 6; ++i) {
+    threads.emplace_back([&, i] {
+      while (!stop) {
+        if (i < 4) {
+          auto result = WaitAny(events[i % 2].get(), events[1 - i % 2].get(), 5ms);
+          if (result.first == WaitResult::kSuccess) {
+            ++received[(i + result.second) % 2];
+          }
+        } else if (WaitFor(events[i % 2].get(), 5ms) == WaitResult::kSuccess) {
+          ++received[i % 2];
+        }
+      }
+    });
+  }
+  std::vector<std::thread> signallers;
+  for (int e = 0; e < 2; ++e) {
+    signallers.emplace_back([&, e] {
+      for (int sent = 1; sent <= kSignals; ++sent) {
+        events[e]->Set();
+        WaitUntil([&] { return received[e] >= sent; });
+        CHECK(received[e] == sent);
+      }
+    });
+  }
+  for (auto& thread : signallers) {
+    thread.join();
+  }
+  stop = true;
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  CHECK(received[0] == kSignals && received[1] == kSignals);
 }
 
 void TimedOutWaitAnyLeavesTheQueue() {
@@ -301,6 +345,27 @@ void TerminatedThreadIsNotHandedASignal() {
     WaitUntil([&] { return syscall(SYS_tgkill, getpid(), thread_id.load(), 0) != 0; });
   }
 }
+
+void TerminatedWaitAnyUsesAtMostOneSignal() {
+  for (int i = 0; i < 20; ++i) {
+    auto first = Event::CreateAutoResetEvent(false);
+    auto second = Event::CreateAutoResetEvent(false);
+    std::atomic<int> thread_id{0};
+    auto thread = rex::thread::Thread::Create({}, [&] {
+      thread_id = gettid();
+      WaitAny(first.get(), second.get(), 20000ms);
+    });
+    CHECK(thread);
+    WaitUntil([&] { return thread_id != 0; });
+    int asleep = 0;
+    WaitUntil([&] { return (asleep = Waiter::IsAsleep(thread_id) ? asleep + 1 : 0) >= 5; });
+    first->Set();
+    second->Set();
+    thread->Terminate(0);
+    WaitUntil([&] { return syscall(SYS_tgkill, getpid(), thread_id.load(), 0) != 0; });
+    CHECK(WaitFor(second.get(), 0ms) == WaitResult::kSuccess);
+  }
+}
 #endif
 
 // The lock algorithm of RtlEnterCriticalSection / RtlLeaveCriticalSection.
@@ -356,18 +421,20 @@ int main() {
   TimedOutWaiterLeavesTheQueue();
   ManualResetWakesEveryWaiter();
   WaitAnyStillSeesTheSignal();
-  WaitAnyPassesOnSignalsItDoesNotUse();
+  WaitAnyUsesOnlyOneSignal();
   TimedOutWaitAnyLeavesTheQueue();
   WaitAllDoesNotHoldAPartialSignal();
 #if defined(__ANDROID__)
   DeadWaiterDoesNotSwallowTheSignal();
   TerminatedThreadIsNotHandedASignal();
+  TerminatedWaitAnyUsesAtMostOneSignal();
 #endif
   std::puts("basic event behaviour ok");
   ResetDoesNotRevokeAHandedOverSignal();
   SignallerCannotTakeBackItsSignal();
   EachSignalWakesOneWaiterInOrder();
   WaitAnyIsNotPassedOver();
+  NoSignalIsLostOrDuplicated();
   FrameLongHoldsDoNotStarveOtherThreads();
   std::puts("event handoff tests passed");
   return 0;

@@ -2502,7 +2502,7 @@ index b52bf39..77f98b3 100644
  #include <rex/math.h>
  #include <rex/memory/utils.h>
 diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
-index 9ac8d15..8e58e84 100644
+index 9ac8d15..18aa515 100644
 --- a/src/core/threading_posix.cpp
 +++ b/src/core/threading_posix.cpp
 @@ -6,6 +6,7 @@
@@ -2544,16 +2544,41 @@ index 9ac8d15..8e58e84 100644
      // Use robust mutexes so waits can recover if owner thread terminates.
      pthread_mutexattr_t attr;
      if (pthread_mutexattr_init(&attr) == 0) {
-@@ -290,7 +295,7 @@ class PosixConditionBase {
+@@ -289,8 +294,7 @@ class PosixConditionBase {
+ 
    WaitResult Wait(std::chrono::milliseconds timeout) {
      bool executed;
-     auto predicate = [this] { return this->signaled(); };
+-    auto predicate = [this] { return this->signaled(); };
 -#if REX_PLATFORM_LINUX
 +#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID  // Bionic has no robust mutexes.
      auto native_mutex = static_cast<pthread_mutex_t*>(mutex_.native_handle());
      int lock_result = pthread_mutex_lock(native_mutex);
      if (lock_result == EOWNERDEAD) {
-@@ -344,7 +349,7 @@ class PosixConditionBase {
+@@ -302,18 +306,21 @@ class PosixConditionBase {
+ #else
+     std::unique_lock<std::mutex> lock(mutex_);
+ #endif
+-    if (predicate()) {
++    if (signaled()) {
+       executed = true;
++      post_execution();
+     } else {
++      const uint64_t ticket = begin_wait();
++      auto predicate = [this, ticket] { return this->wait_satisfied(ticket); };
+       if (timeout == std::chrono::milliseconds::max()) {
+         cond_.wait(lock, predicate);
+         executed = true;  // Did not time out;
+       } else {
+         executed = cond_.wait_for(lock, timeout, predicate);
+       }
++      end_wait(ticket, executed);
+     }
+     if (executed) {
+-      post_execution();
+       return WaitResult::kSuccess;
+     } else {
+       return WaitResult::kTimeout;
+@@ -344,7 +351,7 @@ class PosixConditionBase {
        locks.reserve(handles.size());
  
        for (size_t i = 0; i < handles.size(); ++i) {
@@ -2562,7 +2587,7 @@ index 9ac8d15..8e58e84 100644
          auto native_mutex = static_cast<pthread_mutex_t*>(handles[i]->mutex_.native_handle());
          int result = pthread_mutex_trylock(native_mutex);
          if (result == 0 || result == EOWNERDEAD) {
-@@ -414,9 +419,19 @@ class PosixConditionBase {
+@@ -414,9 +421,19 @@ class PosixConditionBase {
        if (timeout == std::chrono::milliseconds::max()) {
          std::this_thread::sleep_for(std::chrono::milliseconds(1));
        } else {
@@ -2585,7 +2610,115 @@ index 9ac8d15..8e58e84 100644
        }
      }
    }
-@@ -1106,8 +1121,10 @@ std::chrono::milliseconds ComputeAlertableWaitTimeout(
+@@ -428,6 +445,15 @@ class PosixConditionBase {
+  protected:
+   inline virtual bool signaled() const = 0;
+   inline virtual void post_execution() = 0;
++  // Called with mutex_ held around a blocking single-object wait. Objects that
++  // hand a signal to one particular waiter override these.
++  virtual uint64_t begin_wait() { return 0; }
++  virtual bool wait_satisfied([[maybe_unused]] uint64_t ticket) const { return signaled(); }
++  virtual void end_wait([[maybe_unused]] uint64_t ticket, bool satisfied) {
++    if (satisfied) {
++      post_execution();
++    }
++  }
+   std::condition_variable cond_;
+   std::mutex mutex_;
+ };
+@@ -448,7 +474,14 @@ class PosixCondition<Event> : public PosixConditionBase {
+ 
+   bool Signal() override {
+     auto lock = std::unique_lock<std::mutex>(mutex_);
+-    signal_ = true;
++    // As on the console and on Windows, a synchronization event releases a
++    // thread that is already waiting and stays unsignaled. Only setting
++    // signal_ would let the calling thread wait again and take the signal back
++    // before the waiter runs, so a guest critical section held for most of
++    // every frame would starve the other threads.
++    if (manual_reset_ || !HandToOldestWaiter()) {
++      signal_ = true;
++    }
+     cond_.notify_all();
+     return true;
+   }
+@@ -465,8 +498,75 @@ class PosixCondition<Event> : public PosixConditionBase {
+       signal_ = false;
+     }
+   }
++
++  uint64_t begin_wait() override {
++    if (manual_reset_) {
++      return 0;
++    }
++    waiters_.push_back({++last_ticket_, CurrentWaiterThreadId(), false});
++    return last_ticket_;
++  }
++  bool wait_satisfied(uint64_t ticket) const override {
++    if (manual_reset_) {
++      return signal_;
++    }
++    for (const Waiter& waiter : waiters_) {
++      if (waiter.ticket == ticket) {
++        return waiter.released;
++      }
++    }
++    return false;
++  }
++  void end_wait(uint64_t ticket, [[maybe_unused]] bool satisfied) override {
++    // A released waiter consumed its own signal; signal_ belongs to later waits.
++    std::erase_if(waiters_, [ticket](const Waiter& waiter) { return waiter.ticket == ticket; });
++  }
++
++  struct Waiter {
++    uint64_t ticket;
++    pid_t thread_id;
++    bool released;
++  };
++
++  static pid_t CurrentWaiterThreadId() {
++#if REX_PLATFORM_LINUX
++    static thread_local const pid_t thread_id = static_cast<pid_t>(syscall(SYS_gettid));
++    return thread_id;
++#else
++    return 0;
++#endif
++  }
++
++  // Android terminates threads with pthread_exit() in a signal handler, which
++  // runs no destructors, so a dead thread may still be queued. Handing it the
++  // signal would lose the signal.
++  static bool IsAlive([[maybe_unused]] const Waiter& waiter) {
++#if REX_PLATFORM_LINUX
++    return syscall(SYS_tgkill, getpid(), waiter.thread_id, 0) == 0 || errno != ESRCH;
++#else
++    return true;
++#endif
++  }
++
++  bool HandToOldestWaiter() {
++    for (auto waiter = waiters_.begin(); waiter != waiters_.end();) {
++      if (waiter->released) {
++        ++waiter;
++      } else if (IsAlive(*waiter)) {
++        waiter->released = true;
++        return true;
++      } else {
++        waiter = waiters_.erase(waiter);
++      }
++    }
++    return false;
++  }
++
+   bool signal_;
+   const bool manual_reset_;
++  // Threads blocked in a single-object wait on an auto-reset event, oldest first.
++  std::deque<Waiter> waiters_;
++  uint64_t last_ticket_ = 0;
+ };
+ 
+ template <>
+@@ -1106,8 +1206,10 @@ std::chrono::milliseconds ComputeAlertableWaitTimeout(
    if (deadline == std::chrono::steady_clock::time_point::max()) {
      return kAlertablePollSlice;
    }

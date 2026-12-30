@@ -38,7 +38,7 @@ jobs:
 
       - name: Run native synthetic tests
         run: |
-          git -C thirdparty/rexglue-sdk submodule update --init thirdparty/fmt thirdparty/simde thirdparty/spdlog
+          git -C thirdparty/rexglue-sdk submodule update --init thirdparty/cli11 thirdparty/fmt thirdparty/simde thirdparty/spdlog thirdparty/tomlplusplus
           python3 tests/run_native_tests.py
 
       - name: Set up JDK 21

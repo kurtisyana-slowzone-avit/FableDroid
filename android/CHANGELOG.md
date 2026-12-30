@@ -13,6 +13,7 @@
 
 ### Fixed
 - Jagged black slabs on the ground on Adreno 8xx phones (e.g. OnePlus 13). The Auto profile no longer limits ground detail on these GPUs.
+- Random pause on a white or frozen screen around the Microsoft and Lionhead logos, which could last over 40 seconds.
 
 ## 0.6.3 beta — 2026-11-02
 

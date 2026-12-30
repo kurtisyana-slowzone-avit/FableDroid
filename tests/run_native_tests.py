@@ -105,6 +105,35 @@ def native_tests(sdk: Path) -> list[tuple[str, list[str]]]:
             ],
         ),
     ]
+    if os.name != "nt":
+        # Links the SDK's real threading_posix.cpp, which Windows builds do not use.
+        core = sdk / "src" / "core"
+        tests.append(
+            (
+                "event-handoff",
+                [
+                    sdk_include,
+                    f"-I{sdk / 'thirdparty' / 'cli11' / 'include'}",
+                    f"-I{sdk / 'thirdparty' / 'disruptorplus' / 'include'}",
+                    f"-I{sdk / 'thirdparty' / 'fmt' / 'include'}",
+                    f"-I{sdk / 'thirdparty' / 'simde'}",
+                    f"-I{sdk / 'thirdparty' / 'spdlog' / 'include'}",
+                    f"-I{sdk / 'thirdparty' / 'tomlplusplus' / 'include'}",
+                    str(NATIVE / "test_event_handoff.cpp"),
+                    str(core / "threading_posix.cpp"),
+                    str(core / "threading.cpp"),
+                    str(core / "timer_queue.cpp"),
+                    str(core / "clock.cpp"),
+                    str(core / "clock_posix.cpp"),
+                    str(core / "cvar.cpp"),
+                    str(core / "logging.cpp"),
+                    str(core / "platform" / "env_posix.cpp"),
+                    str(sdk / "thirdparty" / "fmt" / "src" / "format.cc"),
+                    "-pthread",
+                    "-ldl",
+                ],
+            )
+        )
     for profile in XEX_PROFILES:
         # The quotes are part of the macro's value. There is no shell to remove them.
         tests.append(

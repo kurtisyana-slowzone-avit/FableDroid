@@ -115,8 +115,9 @@ draw_resolution_scale_y = 1
   slabs. On a OnePlus 13 (Adreno 830, Turnip Gen8 V41), changing only this key to `0.0`
   removed them. In one run of about 50 seconds each, the average went from 27.9 to
   29.8 FPS and frames over 40 ms from 17% to 4%. The Qualcomm driver showed the same slabs
-  with the cap, but has not been tested without it. Adreno 7xx keeps the cap until it is
-  measured there.
+  with the cap and none without it (28.1 to 29.3 FPS, frames over 40 ms from 14% to 7%).
+  The routes were played by hand, so the frame rates are only a guide. Adreno 7xx keeps the
+  cap until it is measured there.
 - **Pipeline cache never loading:** the cache file opened with its read position at
   the end, so it was treated as empty and rewritten each launch. Fixed in the SDK's
   `pipeline_cache.cpp`.

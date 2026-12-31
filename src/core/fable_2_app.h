@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <format>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -85,6 +86,25 @@ class Fable2App : public rex::ReXApp {
 
   std::atomic<bool> alloc_watch_stop_{false};
   std::thread alloc_watch_thread_;
+
+  struct CachedXexVerification {
+    std::filesystem::path xex_path;
+    fable2::xexverify::Outcome outcome;
+  };
+  std::optional<CachedXexVerification> startup_xex_verify_;
+
+  static std::filesystem::path NormalizeXexPath(
+      const std::filesystem::path& path) {
+    std::error_code ec;
+    const auto canonical = std::filesystem::weakly_canonical(path, ec);
+    return ec ? path.lexically_normal() : canonical;
+  }
+
+  std::filesystem::path XexVerifyMarkerPath() const {
+    std::filesystem::path cache = cache_root();
+    if (cache.empty()) cache = game_data_root() / "cache";
+    return cache / "default.xex.sha256";
+  }
 
   void StopAllocWatch() {
     alloc_watch_stop_.store(true, std::memory_order_relaxed);
@@ -409,12 +429,20 @@ class Fable2App : public rex::ReXApp {
     };
     const fable2::config::Values& cfg = fable2::config::Get();
     // XLanguage profile default; config, environment and CLI still win.
-    std::string profile_hash;
-    if (fable2::xexverify::Sha256File(game_data_root() / "default.xex", profile_hash) &&
-        fable2::xexverify::IsAcceptedHash(profile_hash)) {
-      const auto* version = fable2::versions::Find(profile_hash);
-      seed_cvar("user_language", std::to_string(version->language));
-      REXSYS_INFO("[build-profile] detected {}", version->name);
+    const std::filesystem::path default_xex = game_data_root() / "default.xex";
+    const auto xex_outcome =
+        fable2::xexverify::Check(default_xex, XexVerifyMarkerPath());
+    startup_xex_verify_ = CachedXexVerification{
+        NormalizeXexPath(default_xex),
+        xex_outcome,
+    };
+    if (xex_outcome.result == fable2::xexverify::Result::VerifiedCached ||
+        xex_outcome.result == fable2::xexverify::Result::VerifiedFresh) {
+      if (const auto* version =
+              fable2::versions::Find(xex_outcome.actual_hash)) {
+        seed_cvar("user_language", std::to_string(version->language));
+        REXSYS_INFO("[build-profile] detected {}", version->name);
+      }
     }
     seed_cvar("keyboard_gamepad_map", cfg.keyboard_gamepad_map);
     seed_cvar("mouse_look", cfg.mouse_look ? "true" : "false");
@@ -534,9 +562,7 @@ class Fable2App : public rex::ReXApp {
     std::string host_tail{tail};
     std::replace(host_tail.begin(), host_tail.end(), '\\', '/');
     const std::filesystem::path xex = game_data_root() / host_tail;
-    std::filesystem::path cache = cache_root();
-    if (cache.empty()) cache = game_data_root() / "cache";
-    const std::filesystem::path marker = cache / "default.xex.sha256";
+    const std::filesystem::path marker = XexVerifyMarkerPath();
 
     // --skipHash (cvar, see main.cpp): compute and log the default.xex hash,
     // but do not let a mismatch (or an unreadable file) block the launch.
@@ -548,7 +574,14 @@ class Fable2App : public rex::ReXApp {
 
     REXSYS_INFO("[xex-verify] {}", xex.string());
     REXSYS_INFO("[xex-verify] accepted SHA-256: {}", fable2::xexverify::kExpectedHashes);
-    const auto r = fable2::xexverify::Check(xex, marker);
+    fable2::xexverify::Outcome r;
+    if (startup_xex_verify_.has_value() &&
+        startup_xex_verify_->xex_path == NormalizeXexPath(xex)) {
+      r = startup_xex_verify_->outcome;
+      startup_xex_verify_.reset();
+    } else {
+      r = fable2::xexverify::Check(xex, marker);
+    }
     switch (r.result) {
       case fable2::xexverify::Result::VerifiedCached:
         REXSYS_INFO("[xex-verify] actual SHA-256: {} (verified on a previous start; "
